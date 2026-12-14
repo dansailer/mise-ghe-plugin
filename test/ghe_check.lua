@@ -28,6 +28,9 @@ end
 assert_eq(ghe.normalize_tag("v1.2.3"), "1.2.3", "strip v")
 assert_eq(ghe.normalize_tag("1.2.3-rc.1"), "1.2.3-rc.1", "keep prerelease")
 assert_eq(ghe.normalize_tag("release-1.2"), "release-1.2", "keep other prefix")
+assert_eq(ghe.normalize_tag("V2.0.0"), "2.0.0", "strip capital V")
+assert_eq(ghe.normalize_tag("version-1"), "version-1", "keep v not followed by a digit")
+assert_eq(ghe.normalize_tag("vnext"), "vnext", "keep v word")
 
 local owner, repo = ghe.parse_tool("org/repo")
 assert_eq(owner, "org", "parse owner")
@@ -47,7 +50,11 @@ assert_err(function()
     ghe.api_url({ api_url = "https://user:pass@ghe.example/api/v3" })
 end, "userinfo", "reject userinfo")
 assert_eq(ghe.host_from_api_url("https://github.mycompany.com/api/v3"), "github.mycompany.com", "host")
-assert_eq(ghe.host_from_api_url("https://user:pass@github.mycompany.com:443/api/v3"), "github.mycompany.com", "strip userinfo/port")
+assert_eq(
+    ghe.host_from_api_url("https://user:pass@github.mycompany.com:443/api/v3"),
+    "github.mycompany.com",
+    "strip userinfo/port"
+)
 assert_eq(
     ghe.same_http_host("https://ghe.example/api/v3/repos/o/r/releases/assets/1", "https://ghe.example/api/v3"),
     true,
@@ -115,7 +122,7 @@ package.loaded.cmd = prev_cmd
 local prev_runtime = RUNTIME
 local prev_file = package.loaded.file
 local prev_getenv = os.getenv
-local seen_gh_env
+local seen_gh_env, seen_gh_opts
 RUNTIME = {
     osType = "linux",
     archType = "amd64",
@@ -146,13 +153,54 @@ package.loaded.cmd = {
             error("unexpected command: " .. tostring(command))
         end
         seen_gh_env = opts.env
+        seen_gh_opts = opts
         return "ghp_from_gh"
     end,
 }
 assert_eq(ghe.token_from_gh("https://ghe.example/api/v3"), "ghp_from_gh", "gh token with mise env")
 assert_eq(seen_gh_env.GH_CONFIG_DIR, "/home/test/.config/gh", "gh config dir")
-assert_eq(seen_gh_env.PATH, "/usr/bin:/home/test/.local/share/mise/shims", "mise shims appended after PATH")
+-- #10: mise removes its shims from the hook PATH on purpose; the plugin must not
+-- add them back (a mise-managed gh comes from PLUGIN.depends instead).
+assert_eq(seen_gh_env.PATH, "/usr/bin", "mise shims are not added to PATH")
 assert_eq(seen_gh_env.MISE_GHE_IN_GH_LOOKUP, "1", "recursion guard set for gh")
+assert_eq(seen_gh_opts.timeout, 15, "gh auth token has a timeout")
+
+-- #10: GH_CONFIG_DIR is only discovered when gh has no home to resolve it from.
+os.getenv = function(name)
+    if name == "PATH" then
+        return "/usr/bin"
+    end
+    if name == "HOME" then
+        return "/home/test"
+    end
+    return nil
+end
+assert_eq(ghe.token_from_gh("https://ghe.example/api/v3"), "ghp_from_gh", "gh token with HOME")
+assert_eq(seen_gh_env.GH_CONFIG_DIR, nil, "GH_CONFIG_DIR left to gh when HOME is set")
+assert_eq(seen_gh_env.HOME, "/home/test", "HOME passed through")
+os.getenv = function(name)
+    if name == "GH_CONFIG_DIR" then
+        return "/custom/gh"
+    end
+    return nil
+end
+ghe.token_from_gh("https://ghe.example/api/v3")
+assert_eq(seen_gh_env.GH_CONFIG_DIR, "/custom/gh", "explicit GH_CONFIG_DIR wins")
+
+-- #10: the walk neither reports macOS' Library path nor reaches the filesystem root.
+os.getenv = function()
+    return nil
+end
+local probed = {}
+package.loaded.file.exists = function(path)
+    table.insert(probed, path)
+    return path == "/.config/gh/hosts.yml" or path == "/home/test/Library/Application Support/gh/hosts.yml"
+end
+ghe.token_from_gh("https://ghe.example/api/v3")
+assert_eq(seen_gh_env.GH_CONFIG_DIR, nil, "root and Library locations are not used")
+for _, path in ipairs(probed) do
+    assert_eq(path:find("Library", 1, true), nil, "Library path not probed")
+end
 
 -- Nested invocation (gh shim re-entering mise -> this plugin) must not run gh.
 os.getenv = function(name)
@@ -307,7 +355,11 @@ local win_asset   = { name = "tool-windows-amd64.zip",           url = "https://
 local sum_asset   = { name = "tool-linux-amd64.tar.gz.sha256",   url = "https://ghe.example/x/4" }
 assert_eq(ghe.pick_asset({ linux_asset, musl_asset }, {}).name, "tool-linux-amd64.tar.gz", "prefer gnu over musl")
 assert_eq(ghe.pick_asset({ linux_asset, win_asset },  {}).name, "tool-linux-amd64.tar.gz", "prefer native OS")
-assert_eq(ghe.pick_asset({ linux_asset, sum_asset },  {}).name, "tool-linux-amd64.tar.gz", "prefer archive over checksum")
+assert_eq(
+    ghe.pick_asset({ linux_asset, sum_asset }, {}).name,
+    "tool-linux-amd64.tar.gz",
+    "prefer archive over checksum"
+)
 
 -- Platform-aware asset selection (#4, #5). pick_asset reads RUNTIME on each call.
 local function names_to_assets(text)
@@ -648,6 +700,79 @@ assert_err(function()
     ghe.find_release(releases, "0.0.1")
 end, "Unknown version", "missing version")
 
+do
+    -- Newest-first, as the API returns them: a 1.x backport published after 2.0.0.
+    local list = {
+        { tag_name = "v1.9.1", draft = false },
+        { tag_name = "v2.1.0-rc.1", draft = false, prerelease = true },
+        { tag_name = "v2.0.0", draft = false },
+        { tag_name = "v1.9.0", draft = false },
+    }
+    local v = ghe.versions_from_releases(list)
+    assert_eq(table.concat(v, ","), "1.9.0,2.0.0,1.9.1", "prerelease skipped by default")
+    v = ghe.versions_from_releases(list, true)
+    assert_eq(table.concat(v, ","), "1.9.0,2.0.0,2.1.0-rc.1,1.9.1", "prerelease included on request")
+    v = ghe.versions_from_releases(list, false, "v2.0.0")
+    assert_eq(table.concat(v, ","), "1.9.0,1.9.1,2.0.0", "GitHub latest release is last")
+    v = ghe.versions_from_releases(list, false, "v7.0.0")
+    assert_eq(v[#v], "1.9.1", "unknown latest tag is ignored")
+    -- Prereleases stay installable by exact version.
+    assert_eq(ghe.find_release(list, "2.1.0-rc.1").tag_name, "v2.1.0-rc.1", "find prerelease")
+
+    assert_eq(ghe.include_prereleases({ prerelease = true }), true, "prerelease option bool")
+    assert_eq(ghe.include_prereleases({ prerelease = "true" }), true, "prerelease option string")
+    assert_eq(ghe.include_prereleases({ prerelease = "false" }), false, "prerelease option false")
+    assert_eq(ghe.include_prereleases({}), false, "prerelease default")
+end
+
+do
+    local saved_http = package.loaded.http
+    local saved_json = package.loaded.json
+    local requested = {}
+    local responses = {}
+    package.loaded.json = {
+        decode = function(body)
+            return responses.decoded[body]
+        end,
+    }
+    package.loaded.http = {
+        get = function(req)
+            table.insert(requested, req.url)
+            local r = responses[req.url]
+            if r then
+                return { status_code = 200, body = r, headers = {} }
+            end
+            return { status_code = 404, body = "nf", headers = {} }
+        end,
+    }
+    local api = "https://ghe.example/api/v3"
+    local tag_rel = { tag_name = "v3.0.0", draft = false, assets = {} }
+    responses.decoded = {
+        tagrel = tag_rel,
+        latest = { tag_name = "v2.0.0" },
+        list = { { tag_name = "only-by-name", name = "4.0.0", draft = false, assets = {} } },
+    }
+    responses[api .. "/repos/org/tool/releases/tags/v3.0.0"] = "tagrel"
+    responses[api .. "/repos/org/tool/releases/latest"] = "latest"
+    responses[api .. "/repos/org/tool/releases?per_page=100&page=1"] = "list"
+
+    local got = ghe.get_release(api, "org", "tool", "3.0.0", nil)
+    assert_eq(got, tag_rel, "get_release via tags endpoint")
+    assert_eq(#requested, 2, "tries the version, then v-prefixed tag, no listing")
+    assert_eq(requested[2], api .. "/repos/org/tool/releases/tags/v3.0.0", "v-prefixed tag url")
+
+    requested = {}
+    got = ghe.get_release(api, "org", "tool", "4.0.0", nil)
+    assert_eq(got.name, "4.0.0", "get_release falls back to the release list")
+    assert_eq(requested[#requested], api .. "/repos/org/tool/releases?per_page=100&page=1", "list fallback url")
+
+    assert_eq(ghe.latest_release_tag(api, "org", "tool", nil), "v2.0.0", "latest tag")
+    assert_eq(ghe.latest_release_tag(api, "org", "other", nil), nil, "no latest release is nil")
+
+    package.loaded.http = saved_http
+    package.loaded.json = saved_json
+end
+
 local asset = ghe.pick_asset(releases[1].assets, {})
 assert_eq(asset.name, "tool-linux-amd64.tar.gz", "pick linux")
 asset = ghe.pick_asset(releases[1].assets, { asset_pattern = "windows" })
@@ -669,6 +794,30 @@ assert_eq(ghe.bin_name({ bin = "../evil" }, "repo"), "evil", "bin basename")
 assert_err(function()
     ghe.bin_name({ bin = ".." }, "repo")
 end, "Invalid binary name", "reject .. bin")
+
+-- Windows needs an executable extension (#9).
+local function bin_name_on(os_type, ...)
+    local saved = RUNTIME
+    RUNTIME = { osType = os_type, archType = "amd64" }
+    local ok, res = pcall(ghe.bin_name, ...)
+    RUNTIME = saved
+    if not ok then
+        error(res, 0)
+    end
+    return res
+end
+assert_eq(bin_name_on("windows", {}, "jq", "jq-windows-amd64.exe"), "jq.exe", "windows adds .exe")
+assert_eq(bin_name_on("windows", {}, "jq"), "jq.exe", "windows defaults to .exe")
+assert_eq(bin_name_on("windows", { bin = "jq.exe" }, "repo", "jq.exe"), "jq.exe", "no double .exe")
+assert_eq(bin_name_on("windows", { bin = "JQ.EXE" }, "repo"), "JQ.EXE", "existing extension in any case")
+assert_eq(bin_name_on("windows", { bin = "tool" }, "repo", "tool-windows.cmd"), "tool.cmd", "keeps .cmd runnable")
+assert_eq(bin_name_on("linux", {}, "jq", "jq-linux-amd64"), "jq", "no extension on linux")
+assert_eq(bin_name_on("darwin", {}, "jq", "jq.exe"), "jq", "no extension on macOS")
+calls = with_install_stubs("windows", nil, function()
+    ghe.install_asset("/dl/jq-windows-amd64.exe", "/inst", {}, "jq")
+end)
+assert_eq(calls[1], "move /dl/jq-windows-amd64.exe -> /inst/jq.exe", "windows raw .exe keeps its extension")
+assert_eq(#calls, 1, "no chmod on windows")
 
 if not os.getenv("MISE_GHE_API_URL") and not os.getenv("GHE_API_URL") then
     assert_err(function()
@@ -762,7 +911,152 @@ do
     end
     package.loaded.log = saved_log
     package.loaded.json = saved_json
-    assert_eq(ghe.ensure_dir, nil, "ensure_dir removed")
+    local HEX_A = string.rep("a", 64)
+    local HEX_B = string.rep("b", 64)
+    local saved = {
+        getenv = os.getenv,
+        http = package.loaded.http,
+        file = package.loaded.file,
+        cmd = package.loaded.cmd,
+        log = package.loaded.log,
+        runtime = RUNTIME.osType,
+    }
+    local env = {}
+    os.getenv = function(k)
+        return env[k]
+    end
+
+    -- verify_mode
+    assert_eq(ghe.verify_mode({}), "auto", "verify default")
+    assert_eq(ghe.verify_mode({ verify = "Required" }), "required", "verify option")
+    env.MISE_GHE_VERIFY = "off"
+    assert_eq(ghe.verify_mode({}), "off", "verify env")
+    assert_eq(ghe.verify_mode({ verify = "auto" }), "auto", "verify option wins over env")
+    env.MISE_GHE_VERIFY = nil
+    assert_err(function()
+        ghe.verify_mode({ verify = "yes" })
+    end, "Invalid verify mode", "verify invalid")
+
+    -- digest and checksum parsing
+    assert_eq(ghe.digest_sha256({ digest = "sha256:" .. HEX_A:upper() }), HEX_A, "digest sha256")
+    assert_eq(ghe.digest_sha256({ digest = "sha512:" .. HEX_A }), nil, "digest other algorithm")
+    assert_eq(ghe.digest_sha256({ digest = "sha256:abc" }), nil, "digest short")
+    assert_eq(ghe.digest_sha256({}), nil, "no digest")
+    local list = HEX_B .. "  other.tar.gz\n" .. HEX_A .. " *tool-linux-amd64.tar.gz\r\n"
+    assert_eq(ghe.parse_checksums(list, "tool-linux-amd64.tar.gz"), HEX_A, "checksums binary-mode line")
+    assert_eq(ghe.parse_checksums(HEX_A .. "  ./t.zip\n", "t.zip"), HEX_A, "checksums ./ prefix")
+    assert_eq(ghe.parse_checksums("SHA256 (t.zip) = " .. HEX_A .. "\n", "t.zip"), HEX_A, "checksums BSD")
+    assert_eq(ghe.parse_checksums(list, "missing.zip"), nil, "checksums missing entry")
+    assert_eq(ghe.parse_checksums(HEX_A .. "\n", "t.zip", true), HEX_A, "sidecar hash only")
+    assert_eq(ghe.parse_checksums(HEX_A .. "  t.zip-other\n", "t.zip", false), nil, "list needs the name")
+
+    -- sha256_file parses sha256sum and certutil output
+    local seen_cmd
+    package.loaded.cmd = {
+        exec = function(c, opts)
+            seen_cmd = { c = c, opts = opts }
+            if c:find("certutil", 1, true) then
+                return "SHA256 hash of C:\\d\\t.zip:\r\n"
+                    .. HEX_A:sub(1, 2)
+                    .. " "
+                    .. HEX_A:sub(3)
+                    .. "\r\nCertUtil: -hashfile command completed successfully.\r\n"
+            end
+            return HEX_B .. "  " .. opts.env.MISE_GHE_HASH_FILE .. "\n"
+        end,
+    }
+    assert_eq(ghe.sha256_file("/tmp/dl/t.tar.gz"), HEX_B, "sha256sum output")
+    assert_eq(seen_cmd.opts.env.MISE_GHE_HASH_FILE, "/tmp/dl/t.tar.gz", "path passed via env, not the command")
+    assert_eq(seen_cmd.c:find("/tmp/dl", 1, true), nil, "path not in the shell command")
+    RUNTIME.osType = "windows"
+    assert_eq(ghe.sha256_file("C:\\d\\t.zip"), HEX_A, "certutil output")
+    RUNTIME.osType = saved.runtime
+
+    -- expected_sha256 and verify_asset with mocked downloads
+    local files = {}
+    local downloads = {}
+    package.loaded.file = {
+        join_path = function(a, b)
+            return a .. "/" .. b
+        end,
+        exists = function(path)
+            return files[path] ~= nil
+        end,
+    }
+    local tmp = os.tmpname()
+    os.remove(tmp)
+    os.execute("mkdir -p '" .. tmp .. "'")
+    local served = {}
+    package.loaded.http = {
+        download_file = function(req, dest)
+            table.insert(downloads, req.url)
+            local f = assert(io.open(dest, "wb"))
+            f:write(served[req.url] or "")
+            f:close()
+            files[dest] = true
+        end,
+    }
+    local warned = {}
+    package.loaded.log = {
+        warn = function(msg)
+            table.insert(warned, msg)
+        end,
+    }
+    local api = "https://ghe.example/api/v3"
+    local function a(name, id)
+        return { name = name, url = api .. "/repos/o/t/releases/assets/" .. id }
+    end
+    local main_asset = a("t-linux-amd64.tar.gz", 1)
+
+    -- digest wins and needs no download
+    local with_digest = { name = main_asset.name, url = main_asset.url, digest = "sha256:" .. HEX_B }
+    local hex, source = ghe.expected_sha256(with_digest, { with_digest }, tmp, nil, api)
+    assert_eq(hex, HEX_B, "expected from digest")
+    assert_eq(source, "GitHub asset digest", "digest source")
+    assert_eq(#downloads, 0, "digest needs no download")
+
+    -- per-asset sidecar
+    local sidecar = a("t-linux-amd64.tar.gz.sha256", 2)
+    served[sidecar.url] = HEX_A .. "\n"
+    hex, source = ghe.expected_sha256(main_asset, { main_asset, sidecar }, tmp, nil, api)
+    assert_eq(hex, HEX_A, "expected from sidecar")
+    assert_eq(source, sidecar.name, "sidecar source")
+
+    -- release-wide checksums file
+    local sums = a("t_1.0.0_checksums.txt", 3)
+    served[sums.url] = HEX_B .. "  t-darwin-arm64.tar.gz\n" .. HEX_A .. "  t-linux-amd64.tar.gz\n"
+    hex, source = ghe.expected_sha256(main_asset, { main_asset, sums }, tmp, nil, api)
+    assert_eq(hex, HEX_A, "expected from checksums.txt")
+    assert_eq(source, sums.name, "checksums source")
+    assert_eq(ghe.expected_sha256(main_asset, { main_asset }, tmp, nil, api), nil, "nothing published")
+
+    -- verify_asset: match, mismatch, missing in auto/required, off
+    package.loaded.cmd = {
+        exec = function()
+            return HEX_A .. "  x\n"
+        end,
+    }
+    local assets = { main_asset, sums }
+    assert_eq(ghe.verify_asset("/dl/t", main_asset, assets, "auto", tmp, nil, api), sums.name, "verify ok")
+    served[sums.url] = HEX_B .. "  t-linux-amd64.tar.gz\n"
+    assert_err(function()
+        ghe.verify_asset("/dl/t", main_asset, assets, "auto", tmp, nil, api)
+    end, "SHA-256 mismatch for t-linux-amd64.tar.gz", "verify mismatch")
+    assert_eq(ghe.verify_asset("/dl/t", main_asset, { main_asset }, "auto", tmp, nil, api), nil, "auto unverified")
+    assert_eq(#warned, 1, "auto warns when nothing is published")
+    assert_err(function()
+        ghe.verify_asset("/dl/t", main_asset, { main_asset }, "required", tmp, nil, api)
+    end, "No SHA-256 published", "required fails without checksum")
+    downloads = {}
+    assert_eq(ghe.verify_asset("/dl/t", main_asset, assets, "off", tmp, nil, api), nil, "off skips")
+    assert_eq(#downloads, 0, "off downloads nothing")
+
+    os.execute("rm -rf '" .. tmp .. "'")
+    os.getenv = saved.getenv
+    package.loaded.http = saved.http
+    package.loaded.file = saved.file
+    package.loaded.cmd = saved.cmd
+    package.loaded.log = saved.log
 end
 
 print("ghe_check: ok")
