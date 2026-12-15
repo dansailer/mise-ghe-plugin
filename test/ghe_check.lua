@@ -610,22 +610,20 @@ assert_eq(
     "alpha",
     "pattern selects one unlabelled asset"
 )
-
-assert_eq(ghe.is_archive("a.tar.gz"), true, "tar.gz")
-assert_eq(ghe.is_archive("a.tgz"), true, "tgz")
-assert_eq(ghe.is_archive("a.zip"), true, "zip")
-assert_eq(ghe.is_archive("a"), false, "plain binary")
+assert_eq(
+    pick_on("linux", "amd64", names_to_assets("tool-linux-amd64 tool-linux-amd64.tar.gz")),
+    "tool-linux-amd64.tar.gz",
+    "archive outranks raw binary"
+)
 
 -- Asset formats and installation (#6).
-assert_eq(ghe.is_archive("A.TAR.GZ"), true, "upper-case tar.gz")
-assert_eq(ghe.is_archive("a.tar"), true, "tar")
-assert_eq(ghe.is_archive("a.tar.zst"), true, "tar.zst")
-assert_eq(ghe.is_archive("a.gz"), false, "single gz is not an archive")
 assert_eq(ghe.asset_format("a.tgz").ext, ".tar.gz", "tgz canonical")
 assert_eq(ghe.asset_format("a.TXZ").ext, ".tar.xz", "txz canonical")
 assert_eq(ghe.asset_format("a.tbz2").ext, ".tar.bz2", "tbz2 canonical")
 assert_eq(ghe.asset_format("a.tar.gz").kind, "archiver", "tar.gz via archiver")
-assert_eq(ghe.asset_format("a.tar").kind, "tar", "tar via system tar")
+assert_eq(ghe.asset_format("a.tar").kind, "unsupported", "plain tar is unsupported")
+assert_eq(ghe.asset_format("a.tar.zst").kind, "unsupported", "tar.zst is unsupported")
+assert_eq(ghe.asset_format("a.tzst").kind, "unsupported", "tzst is unsupported")
 assert_eq(ghe.asset_format("tool-linux-x64.gz").tool, "gzip", "single gz")
 assert_eq(ghe.asset_format("tool.xz").tool, "xz", "single xz")
 assert_eq(ghe.asset_format("tool.bz2").tool, "bzip2", "single bz2")
@@ -635,7 +633,7 @@ assert_eq(ghe.asset_format("tool-linux-amd64"), nil, "raw binary")
 assert_eq(ghe.asset_format(".gz"), nil, "bare suffix is not a format")
 
 -- install_asset with stubbed mise modules; records every call.
-local function with_install_stubs(os_type, tar_listing, fn)
+local function with_install_stubs(os_type, fn)
     local calls = {}
     local saved = {
         runtime = RUNTIME,
@@ -664,9 +662,6 @@ local function with_install_stubs(os_type, tar_listing, fn)
                 error("paths must be passed via env, not interpolated: " .. command)
             end
             table.insert(calls, "exec " .. command)
-            if command:find("-tvf", 1, true) then
-                return tar_listing or ""
-            end
             return ""
         end,
     }
@@ -681,82 +676,57 @@ local function with_install_stubs(os_type, tar_listing, fn)
     return calls
 end
 
-local calls = with_install_stubs("linux", nil, function()
+local calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool-linux-amd64.tgz", "/inst", {}, "tool")
 end)
 assert_eq(calls[1], "move /dl/tool-linux-amd64.tgz -> /dl/mise-ghe-asset.tar.gz", "tgz renamed for archiver")
 assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst strip=1", "tgz extracted")
 
-calls = with_install_stubs("linux", nil, function()
+calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/TOOL.TAR.GZ", "/inst", {}, "tool")
 end)
 assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst strip=1", "upper-case suffix normalized")
 
-calls = with_install_stubs("linux", nil, function()
+calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool.tar.gz", "/inst", {}, "tool")
 end)
 assert_eq(calls[1], "move /dl/tool.tar.gz -> /dl/mise-ghe-asset.tar.gz", "tar.gz uses a fixed local name")
 
-local function tar_verbose(mode, name)
-    return mode .. "  0 0 0 0 Jan  1  1970 " .. name
-end
-
-calls = with_install_stubs(
-    "linux",
-    tar_verbose("drwxr-xr-x", "tool-1.0/") .. "\n" .. "-rw-r--r--  0 user staff 12 Dec 15 20:36 tool-1.0/my file\n",
-    function()
+assert_err(function()
+    with_install_stubs("linux", function()
         ghe.install_asset("/dl/tool.tar", "/inst", {}, "tool")
-    end
-)
-assert_eq(calls[1], 'exec tar -tvf "$MISE_GHE_ARCHIVE"', "tar listed")
-assert_eq(calls[2], 'exec tar -xf "$MISE_GHE_ARCHIVE" -C "$MISE_GHE_DEST" --strip-components=1', "single dir stripped")
-
-calls = with_install_stubs(
-    "linux",
-    tar_verbose("-rw-r--r--", "./tool") .. "\n" .. tar_verbose("-rw-r--r--", "./README.md") .. "\n",
-    function()
+    end)
+end, "Unsupported asset format .tar:", "plain tar is not installed")
+assert_err(function()
+    with_install_stubs("linux", function()
         ghe.install_asset("/dl/tool.tar.zst", "/inst", {}, "tool")
-    end
-)
-assert_eq(calls[2], 'exec tar -xf "$MISE_GHE_ARCHIVE" -C "$MISE_GHE_DEST"', "root files kept")
+    end)
+end, "Unsupported asset format .tar.zst", "tar.zst is not installed")
+assert_err(function()
+    with_install_stubs("linux", function()
+        ghe.install_asset("/dl/tool.tzst", "/inst", {}, "tool")
+    end)
+end, "Unsupported asset format .tzst", "tzst is not installed")
 
-local unsafe_tar = {
-    { tar_verbose("-rw-r--r--", "../outside"), "path contains .." },
-    { tar_verbose("-rw-r--r--", "/tmp/abs"), "absolute path" },
-    { tar_verbose("-rw-r--r--", "foo/../../etc/x"), "path contains .." },
-    { tar_verbose("-rw-r--r--", "./../sneaky"), "path contains .." },
-    { tar_verbose("lrw-r--r--", "link -> ok"), "symlink" },
-    { tar_verbose("hrw-r--r--", "hard link to ok"), "hard link" },
-    { tar_verbose("crw-r--r--", "dev/null"), "special file" },
-    { "not a listing", "could not parse tar member listing" },
-}
-for _, case in ipairs(unsafe_tar) do
-    assert_err(function()
-        with_install_stubs("linux", case[1] .. "\n", function()
-            ghe.install_asset("/dl/tool.tar", "/inst", {}, "tool")
-        end)
-    end, case[2], "unsafe tar: " .. case[2])
-end
-
-calls = with_install_stubs("linux", nil, function()
+calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool-linux-x64.gz", "/inst", { bin = "tree-sitter" }, "tool")
 end)
 assert_eq(calls[1], 'exec gzip -dc "$MISE_GHE_SOURCE" > "$MISE_GHE_DEST"', "gz decompressed, not moved")
 assert_eq(calls[2], 'exec chmod +x "$MISE_GHE_BIN"', "decompressed binary made executable")
 assert_eq(#calls, 2, "no move of the compressed file")
 
-calls = with_install_stubs("linux", nil, function()
+calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool-linux-amd64", "/inst", {}, "tool")
 end)
 assert_eq(calls[1], "move /dl/tool-linux-amd64 -> /inst/tool", "raw binary moved")
 
 assert_err(function()
-    with_install_stubs("windows", nil, function()
+    with_install_stubs("windows", function()
         ghe.install_asset("/dl/tool-windows-x64.gz", "/inst", {}, "tool")
     end)
 end, "not supported on Windows", "single gz on windows")
 assert_err(function()
-    with_install_stubs("linux", nil, function()
+    with_install_stubs("linux", function()
         ghe.install_asset("/dl/tool.7z", "/inst", {}, "tool")
     end)
 end, "Unsupported asset format .7z", "7z rejected")
@@ -915,7 +885,7 @@ assert_eq(bin_name_on("windows", { bin = "JQ.EXE" }, "repo"), "JQ.EXE", "existin
 assert_eq(bin_name_on("windows", { bin = "tool" }, "repo", "tool-windows.cmd"), "tool.cmd", "keeps .cmd runnable")
 assert_eq(bin_name_on("linux", {}, "jq", "jq-linux-amd64"), "jq", "no extension on linux")
 assert_eq(bin_name_on("darwin", {}, "jq", "jq.exe"), "jq", "no extension on macOS")
-calls = with_install_stubs("windows", nil, function()
+calls = with_install_stubs("windows", function()
     ghe.install_asset("/dl/jq-windows-amd64.exe", "/inst", {}, "jq")
 end)
 assert_eq(calls[1], "move /dl/jq-windows-amd64.exe -> /inst/jq.exe", "windows raw .exe keeps its extension")
