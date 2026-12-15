@@ -68,6 +68,41 @@ assert_eq(
     true,
     "api. prefix overlap"
 )
+assert_eq(
+    ghe.same_http_host("https://api.ghe.example/repos/o/r/releases/assets/1", "https://ghe.example/api/v3"),
+    false,
+    "api. prefix of a GHES host is a different host"
+)
+assert_eq(
+    ghe.same_http_host("https://api.api.company.ghe.com/x", "https://api.company.ghe.com"),
+    false,
+    "doubled api. prefix is a different host"
+)
+assert_eq(
+    ghe.same_http_host("https://api.company.ghe.com/x", "https://company.ghe.com"),
+    false,
+    "bare ghe.com host does not accept its api. name"
+)
+assert_eq(
+    ghe.same_http_host("https://github.com/o/r/releases/download/v1/a", "https://api.github.com"),
+    true,
+    "github.com downloads match api.github.com"
+)
+assert_eq(
+    ghe.same_http_host("https://api.github.com/repos/o/r/releases/assets/1", "https://api.github.com"),
+    true,
+    "api.github.com exact"
+)
+assert_eq(
+    ghe.same_http_host("https://evil.github.com/x", "https://api.github.com"),
+    false,
+    "other github.com subdomain"
+)
+assert_eq(
+    ghe.same_http_host("https://notghe.example/x", "https://api.notghe.example"),
+    false,
+    "generic api. host does not accept the bare host"
+)
 assert_eq(ghe.safe_filename("tool.tar.gz"), "tool.tar.gz", "basename plain")
 assert_eq(ghe.safe_filename("../evil"), "evil", "basename parent")
 assert_eq(ghe.safe_filename("foo/../../../tmp/x"), "x", "basename traversal")
@@ -75,10 +110,23 @@ assert_eq(ghe.safe_filename(".."), nil, "reject ..")
 assert_eq(ghe.safe_filename("."), nil, "reject .")
 local gh_hosts = ghe.gh_hosts_for_api_url("https://api.company.ghe.com/api/v3")
 assert_eq(gh_hosts[1], "api.company.ghe.com", "api host first")
-assert_eq(gh_hosts[2], "company.ghe.com", "strip api. prefix")
+assert_eq(gh_hosts[2], "company.ghe.com", "data residency web host")
 gh_hosts = ghe.gh_hosts_for_api_url("https://github.mycompany.com/api/v3")
 assert_eq(#gh_hosts, 1, "no extra host")
 assert_eq(gh_hosts[1], "github.mycompany.com", "ghe host")
+gh_hosts = ghe.gh_hosts_for_api_url("https://api.github.com")
+assert_eq(gh_hosts[1], "api.github.com", "api.github.com first")
+assert_eq(gh_hosts[2], "github.com", "github.com paired")
+gh_hosts = ghe.gh_hosts_for_api_url("https://api.ghe.example/api/v3")
+assert_eq(#gh_hosts, 1, "GHES api. prefix is not paired")
+assert_eq(gh_hosts[1], "api.ghe.example", "GHES api host kept")
+gh_hosts = ghe.gh_hosts_for_api_url("https://api.api.company.ghe.com")
+assert_eq(#gh_hosts, 1, "doubled api. prefix adds no alias")
+gh_hosts = ghe.gh_hosts_for_api_url("https://api.api.ghe.com")
+assert_eq(#gh_hosts, 1, "api.api.ghe.com adds no alias")
+gh_hosts = ghe.gh_hosts_for_api_url("https://api.notghe.example/api/v3")
+assert_eq(#gh_hosts, 1, "generic api. host has no alias")
+assert_eq(gh_hosts[1], "api.notghe.example", "generic api. host kept")
 
 local prev_cmd = package.loaded.cmd
 package.loaded.cmd = {
@@ -294,6 +342,15 @@ assert_eq(
     token_with_env({ MISE_GHE_API_URL = A_URL, MISE_GHE_TOKEN = "tok-a" }, {}, "https://api.ghe.a.example/api/v3"),
     nil,
     "a subdomain of the configured host is not trusted"
+)
+assert_eq(
+    token_with_env(
+        { MISE_GHE_API_URL = "https://api.notghe.example", MISE_GHE_TOKEN = "tok" },
+        {},
+        "https://notghe.example/api/v3"
+    ),
+    nil,
+    "generic api. prefix does not authorize the bare host"
 )
 assert_eq(token_with_env(env_a, { token = "opt" }, B_URL), "opt", "explicit token option still wins")
 
@@ -534,6 +591,25 @@ assert_eq(
     "tool-latest-linux-amd64.tar.gz",
     "latest is not penalised"
 )
+assert_eq(pick_on("linux", "amd64", names_to_assets("tool")), "tool", "sole unlabelled asset")
+assert_err(function()
+    pick_on("linux", "amd64", names_to_assets("tool other"))
+end, "No matching release asset", "two unlabelled assets are ambiguous")
+assert_eq(
+    pick_on("linux", "amd64", names_to_assets("tool tool-linux-amd64.tar.gz")),
+    "tool-linux-amd64.tar.gz",
+    "labelled asset beats unlabelled"
+)
+assert_eq(
+    pick_on("linux", "amd64", names_to_assets("tool tool-windows-amd64.zip")),
+    "tool",
+    "unlabelled fallback when every other asset is foreign"
+)
+assert_eq(
+    pick_on("linux", "amd64", names_to_assets("alpha beta"), { asset_pattern = "alpha" }),
+    "alpha",
+    "pattern selects one unlabelled asset"
+)
 
 assert_eq(ghe.is_archive("a.tar.gz"), true, "tar.gz")
 assert_eq(ghe.is_archive("a.tgz"), true, "tgz")
@@ -588,7 +664,7 @@ local function with_install_stubs(os_type, tar_listing, fn)
                 error("paths must be passed via env, not interpolated: " .. command)
             end
             table.insert(calls, "exec " .. command)
-            if command:find("-tf", 1, true) then
+            if command:find("-tvf", 1, true) then
                 return tar_listing or ""
             end
             return ""
@@ -621,16 +697,46 @@ calls = with_install_stubs("linux", nil, function()
 end)
 assert_eq(calls[1], "move /dl/tool.tar.gz -> /dl/mise-ghe-asset.tar.gz", "tar.gz uses a fixed local name")
 
-calls = with_install_stubs("linux", "tool-1.0/\ntool-1.0/bin/tool\n", function()
-    ghe.install_asset("/dl/tool.tar", "/inst", {}, "tool")
-end)
-assert_eq(calls[1], 'exec tar -tf "$MISE_GHE_ARCHIVE"', "tar listed")
+local function tar_verbose(mode, name)
+    return mode .. "  0 0 0 0 Jan  1  1970 " .. name
+end
+
+calls = with_install_stubs(
+    "linux",
+    tar_verbose("drwxr-xr-x", "tool-1.0/") .. "\n" .. "-rw-r--r--  0 user staff 12 Dec 15 20:36 tool-1.0/my file\n",
+    function()
+        ghe.install_asset("/dl/tool.tar", "/inst", {}, "tool")
+    end
+)
+assert_eq(calls[1], 'exec tar -tvf "$MISE_GHE_ARCHIVE"', "tar listed")
 assert_eq(calls[2], 'exec tar -xf "$MISE_GHE_ARCHIVE" -C "$MISE_GHE_DEST" --strip-components=1', "single dir stripped")
 
-calls = with_install_stubs("linux", "./tool\n./README.md\n", function()
-    ghe.install_asset("/dl/tool.tar.zst", "/inst", {}, "tool")
-end)
+calls = with_install_stubs(
+    "linux",
+    tar_verbose("-rw-r--r--", "./tool") .. "\n" .. tar_verbose("-rw-r--r--", "./README.md") .. "\n",
+    function()
+        ghe.install_asset("/dl/tool.tar.zst", "/inst", {}, "tool")
+    end
+)
 assert_eq(calls[2], 'exec tar -xf "$MISE_GHE_ARCHIVE" -C "$MISE_GHE_DEST"', "root files kept")
+
+local unsafe_tar = {
+    { tar_verbose("-rw-r--r--", "../outside"), "path contains .." },
+    { tar_verbose("-rw-r--r--", "/tmp/abs"), "absolute path" },
+    { tar_verbose("-rw-r--r--", "foo/../../etc/x"), "path contains .." },
+    { tar_verbose("-rw-r--r--", "./../sneaky"), "path contains .." },
+    { tar_verbose("lrw-r--r--", "link -> ok"), "symlink" },
+    { tar_verbose("hrw-r--r--", "hard link to ok"), "hard link" },
+    { tar_verbose("crw-r--r--", "dev/null"), "special file" },
+    { "not a listing", "could not parse tar member listing" },
+}
+for _, case in ipairs(unsafe_tar) do
+    assert_err(function()
+        with_install_stubs("linux", case[1] .. "\n", function()
+            ghe.install_asset("/dl/tool.tar", "/inst", {}, "tool")
+        end)
+    end, case[2], "unsafe tar: " .. case[2])
+end
 
 calls = with_install_stubs("linux", nil, function()
     ghe.install_asset("/dl/tool-linux-x64.gz", "/inst", { bin = "tree-sitter" }, "tool")
