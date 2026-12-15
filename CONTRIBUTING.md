@@ -42,7 +42,7 @@ mise plugins link --force ghe .
 Public github.com repositories work for most checks (`MISE_GHE_API_URL=https://api.github.com`):
 
 ```sh
-MISE_GHE_API_URL=https://api.github.com test/smoke.sh ripgrep@14.1.1=rg jq@jq-1.7.1=jq
+test/smoke.sh 'ghe:BurntSushi/ripgrep@14.1.1=rg' 'ghe:jqlang/jq@jq-1.7.1=jq'
 MISE_DEBUG=1 mise install ghe:BurntSushi/ripgrep@14.1.1
 ```
 
@@ -59,7 +59,7 @@ mise exec ghe:org/known-tool@<version> -- <binary> --version
 Expect:
 
 - `ls-remote` prints versions oldest → newest, without a leading `v` for `vX.Y.Z` tags.
-- `install` downloads the asset from the API asset URL with `Accept: application/octet-stream`, sending the token only to the `api_url` host.
+- `install` downloads the asset from the API asset URL with `Accept: application/octet-stream`, sending the token only to the `api_url` host and port.
 - A private repository without a token fails with a 404 that says no token was sent.
 
 Never print or log a token, and never interpolate paths or tokens into `cmd.exec` command strings: pass them through `env`.
