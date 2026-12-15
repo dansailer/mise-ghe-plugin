@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
+First release. `ghe:org/repo` installs tools from GitHub Enterprise release assets ([#1](https://github.com/dansailer/mise-ghe-plugin/pull/1), [#2](https://github.com/dansailer/mise-ghe-plugin/pull/2)).
+
 ### Added
 
 - `.tgz`, `.tar`, `.tar.zst` archives and single compressed binaries (`.gz`, `.xz`, `.bz2`, `.zst`) can be installed ([#18](https://github.com/dansailer/mise-ghe-plugin/pull/18)).
@@ -24,8 +28,5 @@ All notable changes to this project are documented here. The format follows [Kee
 - Infinite recursion when `gh` resolved to mise's own shim ([#3](https://github.com/dansailer/mise-ghe-plugin/pull/3)). When `github-cli` is configured, mise installs it first and puts the real `gh` on `PATH` ([#22](https://github.com/dansailer/mise-ghe-plugin/pull/22)).
 - Raw binaries on Windows are installed with an executable extension ([#21](https://github.com/dansailer/mise-ghe-plugin/pull/21)).
 
-## [0.1.0]
-
-Initial version: `ghe:org/repo` backend with version listing, install from release assets, and token lookup from the environment or `gh` ([#1](https://github.com/dansailer/mise-ghe-plugin/pull/1), [#2](https://github.com/dansailer/mise-ghe-plugin/pull/2)). Not tagged.
-
-[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/commits/main
+[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dansailer/mise-ghe-plugin/releases/tag/v0.1.0
