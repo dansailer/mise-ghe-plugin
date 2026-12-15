@@ -22,7 +22,7 @@ Add this to `~/.config/mise/config.toml` (your global mise config):
 
 ```toml
 [plugins]
-ghe = "https://github.com/dansailer/mise-ghe-plugin#v0.1.0"
+ghe = "https://github.com/dansailer/mise-ghe-plugin#v1.0.0"
 
 [tools]
 github-cli = "latest"           # provides gh for authentication
@@ -32,7 +32,7 @@ github-cli = "latest"           # provides gh for authentication
 MISE_GHE_API_URL = "https://ghe.example.com/api/v3"
 ```
 
-`#v0.1.0` pins that release. Omit the tag to follow the default branch. Tags are listed in the [releases](https://github.com/dansailer/mise-ghe-plugin/releases).
+`#v1.0.0` pins that release. Omit the tag to follow the default branch. Tags are listed in the [releases](https://github.com/dansailer/mise-ghe-plugin/releases).
 
 For GitHub Enterprise Cloud with data residency, set `MISE_GHE_API_URL` to `https://api.<subdomain>.ghe.com`.
 
