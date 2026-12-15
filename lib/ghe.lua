@@ -86,7 +86,6 @@ local STRIP_SUFFIXES = { ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", 
 -- Name tokens that mark an asset as unlikely to be the wanted binary.
 local PENALIZED_TOKENS = { "debug", "dbg", "test", "tests", "symbols" }
 
--- Trim optional configuration values before they are validated or compared.
 -- Write to mise's log at the given level ("debug", "warn", ...) when the log
 -- module is available (it is not in the offline tests). Never log tokens.
 local function log_at(level, msg)
@@ -100,6 +99,7 @@ local function log_debug(msg)
     log_at("debug", msg)
 end
 
+-- Trim optional configuration values before they are validated or compared.
 local function trim(s)
     if type(s) ~= "string" then
         return s
@@ -293,7 +293,10 @@ function M.api_url(options)
                 .. " (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
         )
     end
-    if (url:match("^https?://([^/?#]*)") or ""):find("@", 1, true) then
+    -- is_https accepts any letter case. Match the scheme the same way, or
+    -- HTTPS://user:pass@host would skip this check and then be logged.
+    local authority = url:match("^[Hh][Tt][Tt][Pp][Ss]?://([^/?#]*)") or ""
+    if authority:find("@", 1, true) then
         error("GitHub Enterprise API URL must not include userinfo (user:password@). Use a token env var instead.")
     end
     log_debug("Using API URL " .. url)
@@ -326,7 +329,11 @@ function M.host_from_api_url(api_url)
 end
 
 -- Return the effective port of an http(s) URL (default 443 / 80).
+-- A non-string has no port, so same_http_host fails closed instead of erroring.
 local function effective_port(url)
+    if type(url) ~= "string" then
+        return nil
+    end
     local _, port = host_and_port(url)
     if port then
         return tonumber(port)
@@ -621,10 +628,17 @@ function M.http_error_message(url, status, headers, body, sent_token)
                 .. gh_login
                 .. ") or set MISE_GHE_TOKEN."
         end
-        local api_root = url:match("^(https?://[^/]+)/repos/") or url:match("^(https?://[^/]+)/?$")
+        local api_root = url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/repos/")
+            or url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/?$")
         local url_host = M.host_from_api_url(url)
         if api_root and url_host and url_host:sub(1, 4) ~= "api." then
-            msg = msg .. " api_url has no API path: did you mean " .. api_root .. "/api/v3?"
+            -- github.com and GHE Cloud with data residency are https://api.<host>,
+            -- not <host>/api/v3. https://github.com/api/v3 is a 404.
+            if url_host == "github.com" or ends_with(url_host, ".ghe.com") then
+                msg = msg .. " api_url should be the API host: did you mean https://api." .. url_host .. "?"
+            else
+                msg = msg .. " api_url has no API path: did you mean " .. api_root .. "/api/v3?"
+            end
         else
             msg = msg .. api_hint
         end
@@ -659,10 +673,7 @@ end
 
 -- Report a non-fatal problem through mise's log when it is available.
 local function log_warn(msg)
-    local ok, log = pcall(require, "log")
-    if ok and type(log) == "table" and log.warn then
-        log.warn(msg)
-    end
+    log_at("warn", msg)
 end
 
 --- Fetch a JSON API resource that may not exist: nil on 404, data otherwise.
@@ -1325,25 +1336,8 @@ function M.verify_asset(path, asset, assets, mode, dir, token, api_url)
                 .. actual
         )
     end
-    local ok, log = pcall(require, "log")
-    if ok and type(log) == "table" and log.debug then
-        log.debug("Verified SHA-256 of " .. tostring(asset.name) .. " against " .. source)
-    end
+    log_debug("Verified SHA-256 of " .. tostring(asset.name) .. " against " .. source)
     return source
-end
-
---- Create an installation or download directory without interpolating its path.
-function M.ensure_dir(path)
-    local file = require("file")
-    if file.exists(path) then
-        return
-    end
-    local cmd = require("cmd")
-    local command = is_windows() and 'mkdir "%MISE_GHE_DIR%"' or 'mkdir -p "$MISE_GHE_DIR"'
-    local ok, err = pcall(cmd.exec, command, { env = { MISE_GHE_DIR = path } })
-    if not ok and not file.exists(path) then
-        error("Failed to create directory: " .. tostring(err))
-    end
 end
 
 -- Extract a tarball mise's archiver cannot read (.tar, .tar.zst) with the

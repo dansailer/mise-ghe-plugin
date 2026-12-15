@@ -844,6 +844,7 @@ do
         true,
         "IPv6 same host and port"
     )
+    assert_eq(ghe.same_http_host(nil, "https://ghe.example/api/v3"), false, "nil url is not the same host")
 
     -- api_url rejects userinfo only in the authority
     local saved_getenv = os.getenv
@@ -858,6 +859,9 @@ do
     assert_err(function()
         ghe.api_url({ api_url = "https://u:p@ghe.example/api/v3" })
     end, "userinfo", "@ in authority rejected")
+    assert_err(function()
+        ghe.api_url({ api_url = "HTTPS://u:p@ghe.example/api/v3" })
+    end, "userinfo", "uppercase scheme still rejects userinfo")
     os.getenv = saved_getenv
 
     -- distinct HTTP error messages
@@ -884,6 +888,11 @@ do
     assert(m:find("did you mean https://ghe.example/api/v3?", 1, true), "404 missing /api/v3: " .. m)
     m = ghe.http_error_message("https://api.github.com/repos/o/r/releases", 404, {}, "", true)
     assert(not m:find("did you mean", 1, true), "api.github.com needs no /api/v3")
+    m = ghe.http_error_message("https://github.com/repos/o/r/releases", 404, {}, "", true)
+    assert(m:find("did you mean https://api.github.com?", 1, true), "github.com API host: " .. m)
+    assert(not m:find("/api/v3", 1, true), "github.com is not served at /api/v3")
+    m = ghe.http_error_message("https://company.ghe.com/repos/o/r/releases", 404, {}, "", true)
+    assert(m:find("did you mean https://api.company.ghe.com?", 1, true), "ghe.com API host: " .. m)
     m = ghe.http_error_message(url, 502, {}, "bad gateway", true)
     assert(m:find("502", 1, true) and m:find("bad gateway", 1, true), "other status: " .. m)
 
