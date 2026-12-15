@@ -29,11 +29,13 @@ mise config set --global env.MISE_GHE_API_URL "https://ghe.example.com/api/v3"
 gh auth login --hostname ghe.example.com
 ```
 
-To pin the plugin to a release instead of the default branch, append the tag. The same URL works in `[plugins]`. No release is tagged yet; until one is, install the default branch. The form is:
+To pin the plugin to a release instead of the default branch, append the tag. The same URL works in `[plugins]`:
 
 ```sh
 mise plugins install ghe "https://github.com/dansailer/mise-ghe-plugin#v0.1.0"
 ```
+
+See the [releases](https://github.com/dansailer/mise-ghe-plugin/releases) for available tags.
 
 ---
 
@@ -135,7 +137,7 @@ Supported release assets: archives (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz
 | Option | Purpose |
 |--------|---------|
 | `api_url` | Override the GHE API root for one tool (use global `MISE_GHE_API_URL` instead when possible) |
-| `asset_pattern` / `matching` | Filter assets by substring, then pick by OS/arch score |
+| `asset_pattern` / `matching` | Filter assets by substring, then pick by OS/arch score. `matching` is kept as the name mise's `ubi` backend uses |
 | `bin` | Binary name for a non-archive asset (default: repo name) |
 | `prerelease` | `true` to list prereleases in `mise ls-remote` / `latest` (they can always be installed by exact version) |
 | `rename_exe` | Deprecated — use `bin` |
