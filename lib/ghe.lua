@@ -68,6 +68,7 @@ local EMULATED_ARCH = {
 local UNIVERSAL_TOKENS = { "universal", "universal2" }
 
 -- Suffixes identifying metadata sidecars and extractable archives.
+-- stylua: ignore
 local SIDECAR_SUFFIXES = {
     ".sha256", ".sha256sum", ".sha512", ".sha512sum", ".sha1", ".md5", ".b3",
     ".asc", ".sig", ".minisig", ".pem", ".crt", ".cert", ".pub", ".sigstore", ".intoto.jsonl",
@@ -76,6 +77,7 @@ local SIDECAR_SUFFIXES = {
 local ARCHIVE_SUFFIXES = { ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".zip", ".tar" }
 
 -- OS installer packages; this plugin cannot install them, so they are never selected.
+-- stylua: ignore
 local PACKAGE_SUFFIXES = {
     ".deb", ".rpm", ".apk", ".pkg", ".dmg", ".msi", ".msix", ".appx", ".snap", ".flatpak", ".nupkg",
 }
@@ -157,9 +159,7 @@ local function is_sidecar(name)
         return true
     end
     local base = lower:match("([^/]*)$")
-    return base:match("^sha%d*sums?$") ~= nil
-        or base:match("^md5sums?$") ~= nil
-        or base:match("checksums?$") ~= nil
+    return base:match("^sha%d*sums?$") ~= nil or base:match("^md5sums?$") ~= nil or base:match("checksums?$") ~= nil
 end
 
 -- OS installer packages (.deb, .msi, ...) are not installable by this plugin.
@@ -276,8 +276,7 @@ end
 --- Resolve and validate the GHE API root.
 -- A tool option overrides MISE_GHE_API_URL, which overrides GHE_API_URL.
 function M.api_url(options)
-    local url = option_string(options, "api_url")
-        or env_first({ "MISE_GHE_API_URL", "GHE_API_URL" })
+    local url = option_string(options, "api_url") or env_first({ "MISE_GHE_API_URL", "GHE_API_URL" })
     if url then
         url = url:gsub("/+$", "")
     end
@@ -534,13 +533,13 @@ function M.token(options, api_url)
 end
 
 --- Normalize a backend tool name and return its owner and repository.
--- Extra path components are ignored for compatibility with mise tool names.
+-- Anything other than exactly owner/repo is an error, so typos surface.
 function M.parse_tool(tool)
     if type(tool) ~= "string" then
         error("Tool name must be owner/repo")
     end
     tool = trim(tool):gsub("^/+", ""):gsub("/+$", "")
-    local owner, repo = tool:match("^([^/]+)/([^/]+)")
+    local owner, repo = tool:match("^([^/]+)/([^/]+)$")
     if not owner or not repo then
         error("Tool name must be owner/repo, got: " .. tool)
     end
@@ -707,13 +706,7 @@ function M.list_releases(api_url, owner, repo, token)
     local owner_esc = path_escape(owner)
     local repo_esc = path_escape(repo)
     while page <= MAX_RELEASE_PAGES do
-        local url = string.format(
-            "%s/repos/%s/%s/releases?per_page=100&page=%d",
-            api_url,
-            owner_esc,
-            repo_esc,
-            page
-        )
+        local url = string.format("%s/repos/%s/%s/releases?per_page=100&page=%d", api_url, owner_esc, repo_esc, page)
         local data = M.get_json(url, token)
         if type(data) ~= "table" then
             error("Unexpected JSON listing releases for " .. owner .. "/" .. repo)
@@ -901,9 +894,7 @@ local function score_asset(name, os_type, arch_group)
     if any_suffix(name, ARCHIVE_SUFFIXES) then
         score = score + 10
     end
-    local acceptable = os_kind ~= "foreign"
-        and arch_kind ~= "foreign"
-        and (os_kind == "native" or arch_kind ~= "none")
+    local acceptable = os_kind ~= "foreign" and arch_kind ~= "foreign" and (os_kind == "native" or arch_kind ~= "none")
     return score, acceptable
 end
 
@@ -976,9 +967,7 @@ function M.find_release(releases, version)
             end
         end
     end
-    error(
-        "Unknown version '" .. tostring(version) .. "'. Available: " .. list_for_error(available, 20)
-    )
+    error("Unknown version '" .. tostring(version) .. "'. Available: " .. list_for_error(available, 20))
 end
 
 --- Report whether the tool option `prerelease` asks for prereleases.
@@ -1318,7 +1307,7 @@ function M.verify_asset(path, asset, assets, mode, dir, token, api_url)
     if not expected then
         local msg = "No SHA-256 published for release asset " .. tostring(asset.name)
         if mode == "required" then
-            error(msg .. " (verify = required). Set verify = \"auto\" or \"off\" to install it unverified.")
+            error(msg .. ' (verify = required). Set verify = "auto" or "off" to install it unverified.')
         end
         log_warn(msg .. "; installing it unverified")
         return nil

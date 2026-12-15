@@ -17,6 +17,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Environment tokens are only sent to the host they belong to; `MISE_GHE_TOKEN_HOSTS` and `MISE_GHE_ALLOW_GITHUB_TOKEN` widen that ([#19](https://github.com/dansailer/mise-ghe-plugin/pull/19)).
 - `latest` follows the release GitHub marks as Latest. Prereleases are hidden from `ls-remote` unless `prerelease = true`. A release can be installed by its tag ([#23](https://github.com/dansailer/mise-ghe-plugin/pull/23)).
 - A download or API URL on a different port than `api_url` is refused, and the token is not sent there ([#25](https://github.com/dansailer/mise-ghe-plugin/pull/25)).
+- Tool names must be exactly `owner/repo`. Extra path components are an error instead of being ignored ([#27](https://github.com/dansailer/mise-ghe-plugin/pull/27)).
 
 ### Fixed
 
