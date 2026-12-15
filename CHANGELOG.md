@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- A download on `api.<host>` is no longer treated as `<host>`. The `api.` alias is only `api.github.com` with `github.com`, and `api.<tenant>.ghe.com` with `<tenant>.ghe.com`.
+- `.tar` and `.tar.zst` extraction rejects absolute paths, `..` members, symlinks, and hard links before invoking system tar.
+- A release whose only asset has no OS or architecture in its name is installed. Several unlabelled assets still require `asset_pattern`.
+
 ## [0.1.0] - 2026-12-15
 
 First release. `ghe:org/repo` installs tools from GitHub Enterprise release assets ([#1](https://github.com/dansailer/mise-ghe-plugin/pull/1), [#2](https://github.com/dansailer/mise-ghe-plugin/pull/2)).

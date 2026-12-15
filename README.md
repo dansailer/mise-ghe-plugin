@@ -132,7 +132,7 @@ GH_CONFIG_DIR = "/custom/path/to/gh-config"
 
 ## Tool options
 
-Supported release assets: archives (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.zip`; `.tar` and `.tar.zst` via the system `tar`), single compressed binaries (`.gz`, `.xz`, `.bz2`, `.zst`, decompressed with the matching tool; not on Windows), and raw binaries. Archives are extracted with one top-level directory stripped; single binaries are installed as `bin` (default: the repo name).
+Supported release assets: archives (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.zip`; `.tar` and `.tar.zst` via the system `tar`), single compressed binaries (`.gz`, `.xz`, `.bz2`, `.zst`, decompressed with the matching tool; not on Windows), and raw binaries. Archives are extracted with one top-level directory stripped; single binaries are installed as `bin` (default: the repo name). System tar refuses members that are absolute, contain `..`, or are symlinks or hard links.
 
 | Option | Purpose |
 |--------|---------|
@@ -180,6 +180,7 @@ Asset names are split into tokens (`tool_2.0_linux_amd64.tar.gz` → `tool`, `2.
 
 - Checksum and signature files (`.sha256`, `.sha512`, `.sig`, `.pem`, `.intoto.jsonl`, `checksums.txt`, `SHA256SUMS`, …) and OS packages (`.deb`, `.rpm`, `.msi`, `.pkg`, `.dmg`, …) are never installed.
 - Assets labelled for another OS or another architecture are rejected, so a missing build fails with the list of available assets instead of installing the wrong binary.
+- One asset whose name has neither an OS nor an architecture is installed when it is the only such asset. Several unlabelled assets are ambiguous; set `asset_pattern`.
 - A native architecture beats a universal macOS binary (`universal`, `darwin_all`), which beats an emulated one: `amd64` on Apple Silicon (Rosetta 2) and `amd64`/`x86` on Windows on Arm.
 - Archives are preferred over bare binaries, `msvc` over `gnu` on Windows, and glibc over `musl` builds. Names with `debug`/`test` tokens score lower.
 
@@ -227,7 +228,7 @@ Run the command again with `MISE_DEBUG=1` to see the API URL, the chosen release
 
 ## Security
 
-- Tokens are only sent over HTTPS, and only to the host and port they belong to (see [Authentication](#authentication)). Asset downloads are only accepted from that same host and port.
+- Tokens are only sent over HTTPS, and only to the host and port they belong to (see [Authentication](#authentication)). Asset downloads must use that same host and port. `api.github.com` also accepts `github.com`, and `api.<tenant>.ghe.com` also accepts `<tenant>.ghe.com`. Other `api.` names are different hosts.
 - The tool option `token` ends up in `mise.toml`. Prefer `gh auth login` or an environment variable, and never commit a token.
 - Release assets are installed as published. Only install from repositories you trust.
 

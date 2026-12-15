@@ -340,35 +340,53 @@ local function effective_port(url)
     return url:match("^[Hh][Tt][Tt][Pp]://") and 80 or 443
 end
 
---- Return host candidates used for gh authentication and same-host checks.
--- An api.* hostname also permits the corresponding hostname without api.*.
+-- Bare web host that shares a GitHub tenancy with an api.* API host.
+-- github.com release downloads use github.com while the API is api.github.com.
+-- GitHub Enterprise Cloud with data residency uses api.<tenant>.ghe.com and
+-- <tenant>.ghe.com. GHES is https://<host>/api/v3, so any other api.* name is
+-- a different host.
+local function paired_web_host(host)
+    if host == "api.github.com" then
+        return "github.com"
+    end
+    local tenant = host:match("^api%.([^%.]+)%.ghe%.com$")
+    -- api.api.ghe.com is a doubled prefix, not a tenant named "api".
+    if tenant and tenant ~= "api" then
+        return tenant .. ".ghe.com"
+    end
+    return nil
+end
+
+--- Return host candidates used for gh authentication and token allowlists.
+-- api.github.com and api.<tenant>.ghe.com also include their bare web host.
 function M.gh_hosts_for_api_url(api_url)
     local host = M.host_from_api_url(api_url)
     if not host then
         return {}
     end
     local hosts = { host }
-    if host:sub(1, 4) == "api." then
-        local stripped = host:sub(5)
-        if stripped ~= "" then
-            table.insert(hosts, stripped)
-        end
+    local paired = paired_web_host(host)
+    if paired then
+        table.insert(hosts, paired)
     end
     return hosts
 end
 
---- Check whether two URL hosts resolve to the same accepted GHE host.
--- This prevents authenticated asset downloads from following a different host.
+--- Check whether a download URL is on an accepted host for api_url.
+-- The download hostname must equal the API host, or the bare web host paired
+-- with api.github.com or api.<tenant>.ghe.com. The download URL itself is not
+-- rewritten, so api.<ghes-host> stays a different host from <ghes-host>.
 function M.same_http_host(url, api_url)
     if effective_port(url) ~= effective_port(api_url) then
         return false
     end
-    local api_hosts = M.gh_hosts_for_api_url(api_url)
-    for _, host in ipairs(M.gh_hosts_for_api_url(url)) do
-        for _, api_host in ipairs(api_hosts) do
-            if host == api_host then
-                return true
-            end
+    local host = M.host_from_api_url(url)
+    if not host then
+        return false
+    end
+    for _, api_host in ipairs(M.gh_hosts_for_api_url(api_url)) do
+        if host == api_host then
+            return true
         end
     end
     return false
@@ -873,10 +891,12 @@ end
 
 local OS_SCORE = { native = 100, none = 0, foreign = -100 }
 
--- Score an asset name for the current platform. Returns the score and whether
--- the asset is acceptable without an explicit asset_pattern: it must not be
--- labelled for another OS or architecture, and must match the OS or the
--- architecture (natively, universally, or via emulation).
+-- Score an asset name for the current platform. Returns the score, whether
+-- the asset is acceptable without an explicit asset_pattern, and whether the
+-- name has neither an OS nor an architecture token. Acceptable means it is
+-- not labelled for another OS or architecture and it matches the OS or the
+-- architecture (natively, universally, or via emulation). An unlabelled name
+-- is not acceptable on its own; pick_asset may still use the only one.
 local function score_asset(name, os_type, arch_group)
     local tokens = M.name_tokens(name)
     local os_kind = os_match(tokens, os_type)
@@ -894,14 +914,17 @@ local function score_asset(name, os_type, arch_group)
     if any_suffix(name, ARCHIVE_SUFFIXES) then
         score = score + 10
     end
+    local unlabelled = os_kind == "none" and arch_kind == "none"
     local acceptable = os_kind ~= "foreign" and arch_kind ~= "foreign" and (os_kind == "native" or arch_kind ~= "none")
-    return score, acceptable
+    return score, acceptable, unlabelled
 end
 
 --- Select the best release asset for the current platform.
 -- Checksum/signature sidecars and OS packages are never selected. Without an
 -- asset_pattern/matching option, assets labelled for another OS or
--- architecture are rejected; an explicit pattern permits them.
+-- architecture are rejected. One asset with neither label is selected when
+-- it is the only unlabelled candidate; several are ambiguous. An explicit
+-- pattern permits other platforms.
 function M.pick_asset(assets, options)
     options = options or {}
     local os_type, arch_group = platform()
@@ -911,7 +934,8 @@ function M.pick_asset(assets, options)
     end
     local names = {}
     local skipped_package = false
-    local best, best_score = nil, nil
+    local candidates = {}
+    local unlabelled_count = 0
     for _, asset in ipairs(assets or {}) do
         local name = asset.name
         if type(name) == "string" and name ~= "" then
@@ -921,13 +945,26 @@ function M.pick_asset(assets, options)
                 if is_package(lower) then
                     skipped_package = true
                 elseif not is_sidecar(lower) then
-                    local score, acceptable = score_asset(lower, os_type, arch_group)
-                    if (pattern ~= nil or acceptable) and (best_score == nil or score > best_score) then
-                        best = asset
-                        best_score = score
+                    local score, acceptable, unlabelled = score_asset(lower, os_type, arch_group)
+                    if unlabelled then
+                        unlabelled_count = unlabelled_count + 1
                     end
+                    table.insert(candidates, {
+                        asset = asset,
+                        score = score,
+                        acceptable = acceptable,
+                        unlabelled = unlabelled,
+                    })
                 end
             end
+        end
+    end
+    local best, best_score = nil, nil
+    for _, item in ipairs(candidates) do
+        local fallback = item.unlabelled and unlabelled_count == 1
+        if (pattern ~= nil or item.acceptable or fallback) and (best_score == nil or item.score > best_score) then
+            best = item.asset
+            best_score = item.score
         end
     end
     if not best then
@@ -1329,13 +1366,79 @@ function M.verify_asset(path, asset, assets, mode, dir, token, api_url)
     return source
 end
 
+-- LC_ALL=C dates in `tar -tv` output, followed by the member name.
+-- GNU tar and bsdtar both print "Jan  1  1970 " or "Dec 15 20:36 ".
+-- ISO timestamps show up with --full-time and on some builds.
+local TAR_DATE_PATTERNS = {
+    "%a%a%a%s+%d%d?%s+%d%d:%d%d:%d%d%s+",
+    "%a%a%a%s+%d%d?%s+%d%d:%d%d%s+",
+    "%a%a%a%s+%d%d?%s+%d%d%d%d%s+",
+    "%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d:%d%d%s+",
+    "%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d%s+",
+}
+
+-- Split one `tar -tv` line into its type character and member path.
+local function tar_verbose_member(line)
+    local path_at = nil
+    for _, pat in ipairs(TAR_DATE_PATTERNS) do
+        local _, finish = line:find(pat)
+        if finish and (not path_at or finish < path_at) then
+            path_at = finish
+        end
+    end
+    if not path_at or path_at >= #line then
+        return nil, nil
+    end
+    return line:sub(1, 1), line:sub(path_at + 1)
+end
+
+-- Reason a member must not be extracted, or nil when it may.
+-- Links are refused: system tar may write a later member through a symlink.
+-- Absolute paths and ".." are refused even when that tar would strip them.
+local function unsafe_archive_member(kind, path)
+    if kind == "l" then
+        return "symlink"
+    end
+    if kind == "h" then
+        return "hard link"
+    end
+    if kind ~= "-" and kind ~= "d" then
+        return "special file"
+    end
+    local normalized = path:gsub("\\", "/")
+    while normalized:sub(1, 2) == "./" do
+        normalized = normalized:sub(3)
+    end
+    if normalized == "" or normalized == "." then
+        return nil
+    end
+    if normalized:sub(1, 1) == "/" or normalized:match("^%a:") then
+        return "absolute path"
+    end
+    for comp in normalized:gmatch("[^/]+") do
+        if comp == ".." then
+            return "path contains .."
+        end
+    end
+    return nil
+end
+
+local function member_for_strip(path)
+    path = path:gsub("\\", "/")
+    while path:sub(1, 2) == "./" do
+        path = path:sub(3)
+    end
+    return path
+end
+
 -- Extract a tarball mise's archiver cannot read (.tar, .tar.zst) with the
--- system tar (bsdtar on Windows 10+). Like the archiver's strip_components = 1,
--- a single top-level directory is stripped; root-level files are kept.
+-- system tar (bsdtar on Windows 10+). Every member is checked before
+-- extraction. Like the archiver's strip_components = 1, a single top-level
+-- directory is stripped; root-level files are kept.
 local function extract_with_tar(archive, dest)
     local cmd = require("cmd")
-    local env = { MISE_GHE_ARCHIVE = archive, MISE_GHE_DEST = dest }
-    local list_cmd = is_windows() and 'tar -tf "%MISE_GHE_ARCHIVE%"' or 'tar -tf "$MISE_GHE_ARCHIVE"'
+    local env = { MISE_GHE_ARCHIVE = archive, MISE_GHE_DEST = dest, LC_ALL = "C" }
+    local list_cmd = is_windows() and 'tar -tvf "%MISE_GHE_ARCHIVE%"' or 'tar -tvf "$MISE_GHE_ARCHIVE"'
     local ok, listing = pcall(cmd.exec, list_cmd, { env = env })
     if not ok then
         local hint = " with tar (is tar, and zstd for .zst, on PATH?): "
@@ -1343,14 +1446,22 @@ local function extract_with_tar(archive, dest)
     end
     local top, strip = nil, true
     for entry in tostring(listing):gmatch("[^\r\n]+") do
-        entry = entry:gsub("^%./", "")
-        if entry ~= "" and entry ~= "." then
-            local first = entry:match("^([^/]+)/")
+        local kind, path = tar_verbose_member(entry)
+        if not path then
+            error("Refusing to extract " .. archive .. ": could not parse tar member listing")
+        end
+        local reason = unsafe_archive_member(kind, path)
+        if reason then
+            error("Refusing to extract " .. archive .. ": " .. reason .. ": " .. path)
+        end
+        local normalized = member_for_strip(path)
+        if normalized ~= "" and normalized ~= "." then
+            local first = normalized:match("^([^/]+)/")
             if not first or (top and first ~= top) then
                 strip = false
-                break
+            else
+                top = first
             end
-            top = first
         end
     end
     strip = strip and top ~= nil

@@ -59,7 +59,7 @@ mise exec ghe:org/known-tool@<version> -- <binary> --version
 Expect:
 
 - `ls-remote` prints versions oldest → newest, without a leading `v` for `vX.Y.Z` tags.
-- `install` downloads the asset from the API asset URL with `Accept: application/octet-stream`, sending the token only to the `api_url` host and port.
+- `install` downloads the asset from the API asset URL with `Accept: application/octet-stream`, sending the token only to the `api_url` host and port. `api.github.com` and `api.<tenant>.ghe.com` also accept their bare web host. Other `api.` names do not.
 - A private repository without a token fails with a 404 that says no token was sent.
 
 Never print or log a token, and never interpolate paths or tokens into `cmd.exec` command strings: pass them through `env`.
