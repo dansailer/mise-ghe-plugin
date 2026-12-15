@@ -88,6 +88,19 @@ local STRIP_SUFFIXES = { ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", 
 -- Name tokens that mark an asset as unlikely to be the wanted binary.
 local PENALIZED_TOKENS = { "debug", "dbg", "test", "tests", "symbols" }
 
+-- Write to mise's log at the given level ("debug", "warn", ...) when the log
+-- module is available (it is not in the offline tests). Never log tokens.
+local function log_at(level, msg)
+    local ok, log = pcall(require, "log")
+    if ok and type(log) == "table" and type(log[level]) == "function" then
+        log[level](msg)
+    end
+end
+
+local function log_debug(msg)
+    log_at("debug", msg)
+end
+
 -- Trim optional configuration values before they are validated or compared.
 local function trim(s)
     if type(s) ~= "string" then
@@ -219,56 +232,38 @@ local function parent_dir(path)
     return parent
 end
 
--- Find a standard gh configuration directory when mise omitted HOME from the
--- hook environment. pluginDirPath is <MISE_DATA_DIR>/plugins/ghe; two hops up
--- reach <MISE_DATA_DIR>, and one more reaches the home directory where all
--- standard gh config locations live.
+-- Find a standard gh configuration directory, only for hook environments in
+-- which gh could not find its own: none of HOME, USERPROFILE, XDG_CONFIG_HOME
+-- or APPDATA is set. pluginDirPath is <MISE_DATA_DIR>/plugins/ghe and
+-- MISE_DATA_DIR usually lives below the home directory, so the ancestors of the
+-- plugin directory are searched for gh's standard locations
+-- (<home>/.config/gh on Linux and macOS, %APPDATA%\GitHub CLI on Windows).
+-- The walk stops below the filesystem root so it never picks up /.config/gh.
 local function gh_config_dir_from_plugin_path()
+    for _, name in ipairs({ "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA" }) do
+        if nonempty(os.getenv(name)) then
+            return nil
+        end
+    end
     local path = plugin_dir_path()
     if not path then
         return nil
     end
     local file = require("file")
-
-    -- Walk up a few ancestors looking for standard gh config locations.
-    -- This avoids assuming a fixed relationship between <MISE_DATA_DIR> and $HOME.
     local current = path
     for _ = 1, 8 do
         current = parent_dir(current)
-        if not current then
+        if not current or not parent_dir(current) then
             return nil
         end
         for _, candidate in ipairs({
             file.join_path(current, ".config", "gh"),
             file.join_path(current, "AppData", "Roaming", "GitHub CLI"),
-            file.join_path(current, "Library", "Application Support", "gh"),
         }) do
             if file.exists(file.join_path(candidate, "hosts.yml")) then
                 return candidate
             end
         end
-    end
-    return nil
-end
-
--- Find mise's gh shim so a globally installed github-cli can be used by a hook.
--- pluginDirPath is <MISE_DATA_DIR>/plugins/ghe; two hops up reach <MISE_DATA_DIR>.
-local function mise_shims_from_plugin_path()
-    local path = plugin_dir_path()
-    if not path then
-        return nil
-    end
-    local file = require("file")
-
-    -- plugins/ghe -> plugins -> <MISE_DATA_DIR>
-    path = parent_dir(parent_dir(path))
-    if not path then
-        return nil
-    end
-
-    local shims = file.join_path(path, "shims")
-    if file.exists(file.join_path(shims, "gh")) then
-        return shims
     end
     return nil
 end
@@ -287,27 +282,62 @@ function M.api_url(options)
     end
     if not url or url == "" then
         error(
-            "GitHub Enterprise API URL is not set. Set tool option api_url, or environment variable MISE_GHE_API_URL (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
+            "GitHub Enterprise API URL is not set. Set tool option api_url, or environment variable"
+                .. " MISE_GHE_API_URL (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
         )
     end
     if not is_https(url) then
         error(
-            "GitHub Enterprise API URL must be HTTPS. Set tool option api_url, or MISE_GHE_API_URL (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
+            "GitHub Enterprise API URL must be HTTPS. Set tool option api_url, or MISE_GHE_API_URL"
+                .. " (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
         )
     end
-    if url:find("@", 1, true) then
+    -- is_https accepts any letter case. Match the scheme the same way, or
+    -- HTTPS://user:pass@host would skip this check and then be logged.
+    local authority = url:match("^[Hh][Tt][Tt][Pp][Ss]?://([^/?#]*)") or ""
+    if authority:find("@", 1, true) then
         error("GitHub Enterprise API URL must not include userinfo (user:password@). Use a token env var instead.")
     end
+    log_debug("Using API URL " .. url)
     return url
 end
 
 --- Extract the hostname from an API or asset URL.
+-- Split a URL's authority into a lowercase host and a port (nil when absent).
+-- IPv6 literals keep their brackets ("[::1]").
+local function host_and_port(url)
+    if type(url) ~= "string" then
+        return nil, nil
+    end
+    local authority = url:gsub("^%a[%w+.-]*://", ""):match("^([^/?#]*)") or ""
+    authority = authority:gsub("^.*@", "")
+    local host, port
+    if authority:sub(1, 1) == "[" then
+        host, port = authority:match("^(%[[^%]]*%])(.*)$")
+        port = port and port:match("^:(%d+)$")
+    else
+        host, port = authority:match("^([^:]*):?(%d*)$")
+    end
+    host = nonempty(host and host:lower())
+    return host, nonempty(port)
+end
+
 function M.host_from_api_url(api_url)
-    if type(api_url) ~= "string" then
+    local host = host_and_port(api_url)
+    return host
+end
+
+-- Return the effective port of an http(s) URL (default 443 / 80).
+-- A non-string has no port, so same_http_host fails closed instead of erroring.
+local function effective_port(url)
+    if type(url) ~= "string" then
         return nil
     end
-    local host = api_url:gsub("^https?://", ""):gsub("^[^/]*@", ""):gsub("/.*$", ""):gsub(":.*$", "")
-    return nonempty(host:lower())
+    local _, port = host_and_port(url)
+    if port then
+        return tonumber(port)
+    end
+    return url:match("^[Hh][Tt][Tt][Pp]://") and 80 or 443
 end
 
 --- Return host candidates used for gh authentication and same-host checks.
@@ -330,6 +360,9 @@ end
 --- Check whether two URL hosts resolve to the same accepted GHE host.
 -- This prevents authenticated asset downloads from following a different host.
 function M.same_http_host(url, api_url)
+    if effective_port(url) ~= effective_port(api_url) then
+        return false
+    end
     local api_hosts = M.gh_hosts_for_api_url(api_url)
     for _, host in ipairs(M.gh_hosts_for_api_url(url)) do
         for _, api_host in ipairs(api_hosts) do
@@ -341,10 +374,13 @@ function M.same_http_host(url, api_url)
     return false
 end
 
--- Set while `gh auth token` runs. When gh resolves to mise's shim, the shim
--- re-enters mise, which may call this plugin again to resolve a not-yet-installed
--- ghe tool; that nested call must not invoke gh again or it recurses forever.
+-- Set while `gh auth token` runs. mise removes its shims from the hook PATH,
+-- and the plugin finds a mise-managed gh through PLUGIN.depends instead. If gh
+-- still resolves to a mise shim (e.g. a shims dir listed twice in PATH), the
+-- shim re-enters mise, which may call this plugin again; that nested call must
+-- not invoke gh again or it recurses forever.
 local GH_LOOKUP_GUARD = "MISE_GHE_IN_GH_LOOKUP"
+local GH_TIMEOUT_SECONDS = 15
 
 -- Ask gh for a token without interpolating the host into shell source.
 -- The explicit environment repairs the sanitized environment used by mise hooks.
@@ -359,8 +395,8 @@ local function gh_auth_token(host)
         GH_HOST = host,
         GH_PROMPT_DISABLED = "1",
         GIT_TERMINAL_PROMPT = "0",
-        -- Resolve GH_CONFIG_DIR once: prefer the environment value, fall back to
-        -- path discovery so the standard gh login works without any manual config.
+        -- Prefer the environment value; discovery only runs when gh would have no
+        -- home directory to find its own config in.
         GH_CONFIG_DIR = nonempty(os.getenv("GH_CONFIG_DIR")) or gh_config_dir_from_plugin_path(),
     }
     for _, name in ipairs({ "PATH", "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA" }) do
@@ -369,19 +405,8 @@ local function gh_auth_token(host)
             gh_env[name] = value
         end
     end
-    -- Backend hooks may not include mise-managed tool paths in PATH. Append the
-    -- shims dir as a last resort only: a real gh already on PATH must win, because
-    -- the gh shim is mise itself and re-enters this plugin.
-    local shims = mise_shims_from_plugin_path()
-    if shims then
-        local sep = is_windows() and ";" or ":"
-        if gh_env.PATH and gh_env.PATH ~= "" then
-            gh_env.PATH = gh_env.PATH .. sep .. shims
-        else
-            gh_env.PATH = shims
-        end
-    end
-    local ok, output = pcall(cmd.exec, "gh auth token", { env = gh_env })
+    -- A hanging gh (e.g. a credential helper waiting for input) must not block mise.
+    local ok, output = pcall(cmd.exec, "gh auth token", { env = gh_env, timeout = GH_TIMEOUT_SECONDS })
     if not ok then
         return nil
     end
@@ -470,12 +495,14 @@ end
 function M.token(options, api_url)
     local explicit = option_string(options, "token")
     if explicit then
+        log_debug("Using the token from the tool option")
         return explicit
     end
     local host = M.host_from_api_url(api_url)
     if host and M.ghe_token_hosts()[host] then
         local token = env_first(GHE_TOKEN_VARS)
         if token then
+            log_debug("Using a token from MISE_GITHUB_ENTERPRISE_TOKEN/MISE_GHE_TOKEN for " .. host)
             return token
         end
     elseif host then
@@ -487,10 +514,13 @@ function M.token(options, api_url)
     end
     local from_gh = M.token_from_gh(api_url)
     if from_gh then
+        log_debug("Using the gh CLI token for " .. tostring(host))
         return from_gh
     end
     if host and M.generic_token_hosts()[host] then
-        return env_first(GENERIC_TOKEN_VARS)
+        local generic = env_first(GENERIC_TOKEN_VARS)
+        log_debug(generic and ("Using a generic GitHub token env var for " .. host) or ("No token found for " .. host))
+        return generic
     elseif host then
         warn_token_withheld(
             GENERIC_TOKEN_VARS,
@@ -498,6 +528,7 @@ function M.token(options, api_url)
             "generic GitHub tokens are only sent to github.com unless MISE_GHE_ALLOW_GITHUB_TOKEN=1"
         )
     end
+    log_debug("No token found for " .. tostring(host))
     return nil
 end
 
@@ -529,44 +560,108 @@ function M.headers(token, accept)
     return headers
 end
 
+-- Read a response header case-insensitively.
+local function header(headers, name)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local value = headers[name]
+    if value == nil then
+        for k, v in pairs(headers) do
+            if type(k) == "string" and k:lower() == name then
+                value = v
+                break
+            end
+        end
+    end
+    return value and tostring(value)
+end
+
+--- Build the error message for a non-2xx GitHub API response.
+-- Distinguishes rate limiting, failed authentication, missing permissions
+-- and "not found" (which GitHub also returns for private repositories the
+-- caller cannot see, and for an api_url without /api/v3).
+function M.http_error_message(url, status, headers, body, sent_token)
+    local hosts = M.gh_hosts_for_api_url(url)
+    local host = hosts[#hosts]
+    local gh_login = host and ("gh auth login --hostname " .. host) or "gh auth login"
+    local gh_status = host and ("gh auth status --hostname " .. host) or "gh auth status"
+    local api_hint = " Check api_url (tool option api_url, MISE_GHE_API_URL, or GHE_API_URL)."
+    local remaining = header(headers, "x-ratelimit-remaining")
+    if status == 429 or (status == 403 and remaining == "0") then
+        local msg = "GitHub API rate limit exceeded (" .. tostring(status) .. ")"
+        local reset = tonumber(header(headers, "x-ratelimit-reset") or "")
+        if reset then
+            msg = msg .. "; it resets at " .. os.date("!%Y-%m-%d %H:%M:%S UTC", reset)
+        end
+        if not sent_token then
+            msg = msg .. ". Requests without a token have a much lower limit: authenticate with " .. gh_login
+        end
+        return msg .. "."
+    end
+    if status == 401 then
+        return "GitHub API returned 401: authentication failed for "
+            .. tostring(M.host_from_api_url(url))
+            .. ". The token is missing, invalid or expired. Authenticate with gh ("
+            .. gh_login
+            .. "), or set MISE_GITHUB_ENTERPRISE_TOKEN or MISE_GHE_TOKEN (Contents: read)."
+            .. " Environment tokens are only sent to the MISE_GHE_API_URL host or hosts in MISE_GHE_TOKEN_HOSTS"
+            .. " (see the README)."
+    end
+    if status == 403 then
+        return "GitHub API returned 403 (forbidden) for "
+            .. url
+            .. ". The token lacks access: it needs Contents: read on the repository, and SSO authorization"
+            .. " if the organization uses SAML SSO. Check with "
+            .. gh_status
+            .. ". Response: "
+            .. truncate(body, 200)
+    end
+    if status == 404 then
+        local msg = "GitHub API returned 404 for " .. url .. ". Check the org/repo name."
+        if sent_token then
+            msg = msg .. " If the repository is private, make sure your token can read it (" .. gh_status .. ")."
+        else
+            msg = msg
+                .. " No token was sent: if the repository is private, authenticate with gh ("
+                .. gh_login
+                .. ") or set MISE_GHE_TOKEN."
+        end
+        local api_root = url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/repos/")
+            or url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/?$")
+        local url_host = M.host_from_api_url(url)
+        if api_root and url_host and url_host:sub(1, 4) ~= "api." then
+            -- github.com and GHE Cloud with data residency are https://api.<host>,
+            -- not <host>/api/v3. https://github.com/api/v3 is a 404.
+            if url_host == "github.com" or ends_with(url_host, ".ghe.com") then
+                msg = msg .. " api_url should be the API host: did you mean https://api." .. url_host .. "?"
+            else
+                msg = msg .. " api_url has no API path: did you mean " .. api_root .. "/api/v3?"
+            end
+        else
+            msg = msg .. api_hint
+        end
+        return msg
+    end
+    return "GitHub API returned " .. tostring(status) .. " for " .. url .. ": " .. truncate(body, 500)
+end
+
 --- Fetch and decode a JSON API response with useful status-specific errors.
 function M.get_json(url, token)
     local http = require("http")
     local json = require("json")
-    local resp, err = http.get({
+    log_debug("GET " .. url .. (token and " (with token)" or " (no token)"))
+    -- http.get raises on network errors itself.
+    local resp = http.get({
         url = url,
         headers = M.headers(token),
     })
-    if err ~= nil then
-        error("HTTP request failed: " .. tostring(err))
-    end
     if not resp then
         error("HTTP request failed: empty response from " .. url)
     end
     local status = resp.status_code
-    if status == 401 or status == 403 then
-        local hosts = M.gh_hosts_for_api_url(url)
-        local host = hosts[#hosts]
-        local gh_hint = host and ("gh auth login --hostname " .. host) or "gh auth login"
-        error(
-            "GitHub Enterprise API returned "
-                .. tostring(status)
-                .. " (unauthorized/forbidden). Authenticate with gh ("
-                .. gh_hint
-                .. "), or set MISE_GITHUB_ENTERPRISE_TOKEN or MISE_GHE_TOKEN (Contents: read)."
-                .. " Environment tokens are only sent to the MISE_GHE_API_URL host or hosts in MISE_GHE_TOKEN_HOSTS"
-                .. " (see the README)."
-        )
-    end
-    if status == 404 then
-        error(
-            "GitHub Enterprise API returned 404 for "
-                .. url
-                .. ". Check org/repo and api_url (tool option api_url, MISE_GHE_API_URL, or GHE_API_URL)."
-        )
-    end
     if status < 200 or status >= 300 then
-        error("GitHub Enterprise API returned " .. tostring(status) .. ": " .. truncate(resp.body, 500))
+        error(M.http_error_message(url, status, resp.headers, resp.body, token ~= nil))
     end
     local ok, data = pcall(json.decode, resp.body or "")
     if not ok then
@@ -575,14 +670,42 @@ function M.get_json(url, token)
     return data
 end
 
---- Fetch all published releases for a repository, up to ten API pages.
--- The API's release order is preserved for later version ordering decisions.
+-- Report a non-fatal problem through mise's log when it is available.
+local function log_warn(msg)
+    log_at("warn", msg)
+end
+
+--- Fetch a JSON API resource that may not exist: nil on 404, data otherwise.
+-- Other errors are raised with the same messages as get_json.
+function M.try_get_json(url, token)
+    local http = require("http")
+    local json = require("json")
+    local resp = http.get({ url = url, headers = M.headers(token) })
+    if resp and resp.status_code == 404 then
+        return nil
+    end
+    if resp and resp.status_code >= 200 and resp.status_code < 300 then
+        local ok, data = pcall(json.decode, resp.body or "")
+        if ok then
+            return data
+        end
+    end
+    -- Let get_json produce its status-specific error message.
+    return M.get_json(url, token)
+end
+
+-- Maximum number of release pages (100 releases each) that are listed.
+local MAX_RELEASE_PAGES = 10
+
+--- Fetch all published releases for a repository, up to MAX_RELEASE_PAGES
+-- API pages (drafts are included and filtered by the callers). The API's
+-- newest-first order is preserved.
 function M.list_releases(api_url, owner, repo, token)
     local all = {}
     local page = 1
     local owner_esc = path_escape(owner)
     local repo_esc = path_escape(repo)
-    while page <= 10 do
+    while page <= MAX_RELEASE_PAGES do
         local url = string.format("%s/repos/%s/%s/releases?per_page=100&page=%d", api_url, owner_esc, repo_esc, page)
         local data = M.get_json(url, token)
         if type(data) ~= "table" then
@@ -604,17 +727,41 @@ function M.list_releases(api_url, owner, repo, token)
         if #data < 100 then
             break
         end
+        if page == MAX_RELEASE_PAGES then
+            log_warn(
+                owner
+                    .. "/"
+                    .. repo
+                    .. " has more than "
+                    .. (MAX_RELEASE_PAGES * 100)
+                    .. " releases; only the newest "
+                    .. (MAX_RELEASE_PAGES * 100)
+                    .. " are listed"
+            )
+        end
         page = page + 1
     end
     return all
 end
 
---- Remove one conventional leading v from a release tag.
+--- Return the tag of the release GitHub marks as "Latest", or nil.
+-- That release is never a draft or prerelease.
+function M.latest_release_tag(api_url, owner, repo, token)
+    local url = string.format("%s/repos/%s/%s/releases/latest", api_url, path_escape(owner), path_escape(repo))
+    local data = M.try_get_json(url, token)
+    if type(data) ~= "table" then
+        return nil
+    end
+    return nonempty(data.tag_name)
+end
+
+--- Remove one conventional leading v from a release tag: only a "v" or "V"
+-- directly followed by a digit (v1.2.3 -> 1.2.3, but version-1 stays).
 function M.normalize_tag(tag)
     if type(tag) ~= "string" then
         return tag
     end
-    return (tag:gsub("^v", ""))
+    return (tag:gsub("^[vV](%d)", "%1"))
 end
 
 -- Match a requested version while accepting either v1.2.3 or 1.2.3.
@@ -795,6 +942,7 @@ function M.pick_asset(assets, options)
         end
         error(msg)
     end
+    log_debug("Selected asset " .. best.name .. " (score " .. tostring(best_score) .. ")")
     return best
 end
 
@@ -814,6 +962,7 @@ function M.find_release(releases, version)
                 table.insert(available, M.normalize_tag(tag))
             end
             if version_matches(rel.tag_name, version) or version_matches(rel.name, version) then
+                log_debug("Selected release " .. tostring(tag) .. " for version " .. tostring(version))
                 return rel
             end
         end
@@ -821,15 +970,29 @@ function M.find_release(releases, version)
     error("Unknown version '" .. tostring(version) .. "'. Available: " .. list_for_error(available, 20))
 end
 
+--- Report whether the tool option `prerelease` asks for prereleases.
+function M.include_prereleases(options)
+    local value = type(options) == "table" and options.prerelease
+    if type(value) == "string" then
+        value = trim(value):lower()
+        return value == "true" or value == "1" or value == "yes"
+    end
+    return value == true
+end
+
 --- Convert non-draft releases into unique versions, oldest first.
--- The GHE API returns releases newest-first; iterating in reverse gives oldest-first.
-function M.versions_from_releases(releases)
+-- The API returns releases newest-first; iterating in reverse gives oldest-first.
+-- Prereleases are skipped unless include_prereleases is true. mise treats the
+-- last version as `latest`, so the release GitHub marks as "Latest"
+-- (latest_tag) is moved to the end: a backport published after a newer
+-- major release then does not become `latest`.
+function M.versions_from_releases(releases, include_prereleases, latest_tag)
     local seen = {}
     local result = {}
     local list = releases or {}
     for i = #list, 1, -1 do
         local rel = list[i]
-        if rel.draft ~= true then
+        if rel.draft ~= true and (include_prereleases or rel.prerelease ~= true) then
             local tag = release_tag(rel)
             if tag then
                 local v = M.normalize_tag(tag)
@@ -840,7 +1003,44 @@ function M.versions_from_releases(releases)
             end
         end
     end
+    local latest = latest_tag and M.normalize_tag(latest_tag)
+    if latest and seen[latest] and result[#result] ~= latest then
+        for i, v in ipairs(result) do
+            if v == latest then
+                table.remove(result, i)
+                break
+            end
+        end
+        table.insert(result, latest)
+    end
     return result
+end
+
+--- Fetch the non-draft release for one version, trying the tags endpoint
+-- for the version as given and with/without a leading "v" before falling
+-- back to the full release list (for releases found only by display name).
+function M.get_release(api_url, owner, repo, version, token)
+    local candidates = { version }
+    local normalized = M.normalize_tag(version)
+    if normalized ~= version then
+        table.insert(candidates, normalized)
+    elseif version:match("^%d") then
+        table.insert(candidates, "v" .. version)
+    end
+    for _, tag in ipairs(candidates) do
+        local url = string.format(
+            "%s/repos/%s/%s/releases/tags/%s",
+            api_url,
+            path_escape(owner),
+            path_escape(repo),
+            path_escape(tag)
+        )
+        local rel = M.try_get_json(url, token)
+        if type(rel) == "table" and rel.draft ~= true and type(rel.assets) == "table" then
+            return rel
+        end
+    end
+    return M.find_release(M.list_releases(api_url, owner, repo, token), version)
 end
 
 -- How the installer handles each asset suffix, longest suffixes first.
@@ -921,27 +1121,212 @@ function M.download_asset(asset, dest, token, api_url)
         error("Download URL host does not match api_url")
     end
     local headers = M.headers(from_api and token or nil, "application/octet-stream")
-    local err = http.download_file({ url = url, headers = headers }, dest)
-    if err ~= nil then
-        error("Download failed: " .. tostring(err))
-    end
+    log_debug("Downloading " .. tostring(asset.name) .. " from " .. url)
+    -- http.download_file raises on network and HTTP errors itself.
+    http.download_file({ url = url, headers = headers }, dest)
     if not file.exists(dest) then
         error("Download failed: file was not written")
     end
 end
 
---- Create an installation or download directory without interpolating its path.
-function M.ensure_dir(path)
+-- Verification modes for downloaded assets (tool option `verify`, env MISE_GHE_VERIFY).
+local VERIFY_MODES = { auto = true, required = true, off = true }
+
+--- Return the download verification mode: "auto" (default), "required" or "off".
+function M.verify_mode(options)
+    local value = option_string(options, "verify") or nonempty(os.getenv("MISE_GHE_VERIFY")) or "auto"
+    value = trim(value):lower()
+    if not VERIFY_MODES[value] then
+        error("Invalid verify mode '" .. value .. "': use auto, required or off")
+    end
+    return value
+end
+
+-- Release assets that list checksums for several files, matched case-insensitively.
+local CHECKSUM_LIST_NAMES = {
+    "checksums.txt",
+    "checksums.sha256",
+    "sha256sums",
+    "sha256sums.txt",
+    "sha256sum.txt",
+}
+
+local function is_checksum_list(name)
+    local lower = name:lower()
+    for _, n in ipairs(CHECKSUM_LIST_NAMES) do
+        if lower == n then
+            return true
+        end
+    end
+    -- e.g. tool_1.2.3_checksums.txt, tool-1.2.3-SHA256SUMS
+    return ends_with(lower, "checksums.txt") or ends_with(lower, "sha256sums") or ends_with(lower, "sha256sums.txt")
+end
+
+--- Return the lowercase hex SHA-256 from a GitHub asset `digest` ("sha256:<hex>"), or nil.
+function M.digest_sha256(asset)
+    local digest = type(asset) == "table" and asset.digest
+    if type(digest) ~= "string" then
+        return nil
+    end
+    local hex = digest:match("^[Ss][Hh][Aa]256:(%x+)$")
+    if hex and #hex == 64 then
+        return hex:lower()
+    end
+    return nil
+end
+
+--- Find the SHA-256 for `name` in checksum file text.
+-- Accepts "<hex>  name", "<hex> *name", "<hex>  ./name" and BSD
+-- "SHA256 (name) = <hex>" lines, and a file that
+-- holds a single hash (a per-asset sidecar) when single_ok is true.
+function M.parse_checksums(text, name, single_ok)
+    if type(text) ~= "string" then
+        return nil
+    end
+    local hashes = {}
+    for line in text:gmatch("[^\r\n]+") do
+        local hex, rest = line:match("^%s*(%x+)%s+%*?(.-)%s*$")
+        if not hex then
+            -- BSD style: "SHA256 (name) = <hex>"
+            rest, hex = line:match("^%s*SHA256 %((.-)%) = (%x+)%s*$")
+        end
+        if hex and #hex == 64 then
+            rest = rest:gsub("^%./", "")
+            if rest == name then
+                return hex:lower()
+            end
+            table.insert(hashes, { hex = hex:lower(), rest = rest })
+        else
+            local only = line:match("^%s*(%x+)%s*$")
+            if only and #only == 64 then
+                table.insert(hashes, { hex = only:lower(), rest = "" })
+            end
+        end
+    end
+    if single_ok and #hashes == 1 then
+        return hashes[1].hex
+    end
+    return nil
+end
+
+-- Download a small checksum asset next to the downloads and return its text.
+local function fetch_text_asset(asset, dir, token, api_url)
     local file = require("file")
-    if file.exists(path) then
-        return
+    local name = M.safe_filename(asset.name)
+    if not name then
+        return nil
     end
+    local path = file.join_path(dir, name)
+    M.download_asset(asset, path, token, api_url)
+    local f = io.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local text = f:read("*a")
+    f:close()
+    return text
+end
+
+--- Find the expected SHA-256 for `asset` in release `assets`.
+-- Prefers the asset's API `digest`, then a "<name>.sha256" / ".sha256sum"
+-- sidecar, then a release-wide checksums file. Returns hex, source (or nil).
+function M.expected_sha256(asset, assets, dir, token, api_url)
+    local hex = M.digest_sha256(asset)
+    if hex then
+        return hex, "GitHub asset digest"
+    end
+    local by_name = {}
+    for _, a in ipairs(assets or {}) do
+        if type(a) == "table" and type(a.name) == "string" then
+            by_name[a.name] = a
+        end
+    end
+    for _, suffix in ipairs({ ".sha256", ".sha256sum", ".sha256.txt" }) do
+        local sidecar = by_name[asset.name .. suffix]
+        if sidecar then
+            hex = M.parse_checksums(fetch_text_asset(sidecar, dir, token, api_url), asset.name, true)
+            if hex then
+                return hex, sidecar.name
+            end
+        end
+    end
+    for _, a in ipairs(assets or {}) do
+        if type(a) == "table" and type(a.name) == "string" and a ~= asset and is_checksum_list(a.name) then
+            hex = M.parse_checksums(fetch_text_asset(a, dir, token, api_url), asset.name, false)
+            if hex then
+                return hex, a.name
+            end
+        end
+    end
+    return nil
+end
+
+--- Compute the lowercase hex SHA-256 of a file with the platform's tool:
+-- certutil on Windows, sha256sum or shasum elsewhere.
+function M.sha256_file(path)
     local cmd = require("cmd")
-    local command = is_windows() and 'mkdir "%MISE_GHE_DIR%"' or 'mkdir -p "$MISE_GHE_DIR"'
-    local ok, err = pcall(cmd.exec, command, { env = { MISE_GHE_DIR = path } })
-    if not ok and not file.exists(path) then
-        error("Failed to create directory: " .. tostring(err))
+    local ok, out
+    if is_windows() then
+        if path:find('"', 1, true) then
+            error("Cannot hash a path containing a double quote: " .. path)
+        end
+        ok, out = pcall(cmd.exec, 'certutil -hashfile "' .. path .. '" SHA256', { timeout = 300 })
+    else
+        ok, out = pcall(
+            cmd.exec,
+            'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$MISE_GHE_HASH_FILE"; '
+                .. 'else shasum -a 256 "$MISE_GHE_HASH_FILE"; fi',
+            { env = { MISE_GHE_HASH_FILE = path }, timeout = 300 }
+        )
     end
+    if not ok then
+        error("Could not compute SHA-256 of " .. path .. ": " .. tostring(out))
+    end
+    for line in tostring(out):gmatch("[^\r\n]+") do
+        -- sha256sum/shasum print "<hex>  <path>"; certutil prints the hash on
+        -- its own line, with spaces between the bytes in older versions.
+        local hex = line:match("^(%x+)%s")
+        if not hex or #hex ~= 64 then
+            hex = line:gsub("%s", ""):match("^(%x+)$")
+        end
+        if hex and #hex == 64 then
+            return hex:lower()
+        end
+    end
+    error("Could not parse SHA-256 output for " .. path)
+end
+
+--- Verify a downloaded asset against its published SHA-256.
+-- mode "off" skips; "auto" warns when no checksum is published; "required"
+-- fails then. A mismatch always fails. Returns the checksum source or nil.
+function M.verify_asset(path, asset, assets, mode, dir, token, api_url)
+    if mode == "off" then
+        return nil
+    end
+    local expected, source = M.expected_sha256(asset, assets, dir, token, api_url)
+    if not expected then
+        local msg = "No SHA-256 published for release asset " .. tostring(asset.name)
+        if mode == "required" then
+            error(msg .. ' (verify = required). Set verify = "auto" or "off" to install it unverified.')
+        end
+        log_warn(msg .. "; installing it unverified")
+        return nil
+    end
+    local actual = M.sha256_file(path)
+    if actual ~= expected then
+        error(
+            "SHA-256 mismatch for "
+                .. tostring(asset.name)
+                .. ": expected "
+                .. expected
+                .. " ("
+                .. source
+                .. "), got "
+                .. actual
+        )
+    end
+    log_debug("Verified SHA-256 of " .. tostring(asset.name) .. " against " .. source)
+    return source
 end
 
 -- Extract a tarball mise's archiver cannot read (.tar, .tar.zst) with the
@@ -1026,7 +1411,7 @@ function M.install_asset(path, install_path, options, repo)
         extract_with_tar(path, install_path)
         return
     end
-    local dest = file.join_path(install_path, M.bin_name(options, repo))
+    local dest = file.join_path(install_path, M.bin_name(options, repo, M.safe_filename(path)))
     if format and format.kind == "compressed" then
         decompress_single(format, path, dest)
     else
@@ -1044,15 +1429,31 @@ function M.chmod_x(path)
     cmd.exec('chmod +x "$MISE_GHE_BIN"', { env = { MISE_GHE_BIN = path } })
 end
 
+-- File extensions Windows runs through PATHEXT.
+local WINDOWS_EXEC_SUFFIXES = { ".exe", ".cmd", ".bat", ".ps1", ".com" }
+
 --- Resolve and validate the installed binary name for a repository.
--- The bin option is preferred; rename_exe is a deprecated synonym.
-function M.bin_name(options, repo)
+-- The bin option is preferred; rename_exe is a deprecated synonym. On Windows
+-- the name gets the asset's executable extension (default .exe) unless it
+-- already has one, because Windows only runs files with a PATHEXT extension.
+function M.bin_name(options, repo, asset_name)
     local name = option_string(options, "bin")
         or option_string(options, "rename_exe") -- deprecated: use bin
         or repo
     local safe = M.safe_filename(name)
     if not safe then
         error("Invalid binary name")
+    end
+    if is_windows() and not any_suffix(safe:lower(), WINDOWS_EXEC_SUFFIXES) then
+        local ext = ".exe"
+        if type(asset_name) == "string" then
+            for _, suffix in ipairs(WINDOWS_EXEC_SUFFIXES) do
+                if ends_with(asset_name:lower(), suffix) then
+                    ext = suffix
+                end
+            end
+        end
+        safe = safe .. ext
     end
     return safe
 end
