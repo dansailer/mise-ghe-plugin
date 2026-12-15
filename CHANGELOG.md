@@ -4,15 +4,19 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-15
+
+Install uses mise's archiver only ([#29](https://github.com/dansailer/mise-ghe-plugin/pull/29), [#30](https://github.com/dansailer/mise-ghe-plugin/pull/30)).
+
 ### Removed
 
-- `.tar`, `.tar.zst`, and `.tzst` archives are no longer installed.
+- `.tar`, `.tar.zst`, and `.tzst` archives are no longer installed ([#30](https://github.com/dansailer/mise-ghe-plugin/pull/30)).
 
 ### Fixed
 
-- A download on `api.<host>` is no longer treated as `<host>`. The `api.` alias is only `api.github.com` with `github.com`, and `api.<tenant>.ghe.com` with `<tenant>.ghe.com`.
-- An archive suffix always outranks a raw binary with the same OS and architecture.
-- A release whose only asset has no OS or architecture in its name is installed. Several unlabelled assets still require `asset_pattern`.
+- A download on `api.<host>` is no longer treated as `<host>`. The `api.` alias is only `api.github.com` with `github.com`, and `api.<tenant>.ghe.com` with `<tenant>.ghe.com` ([#29](https://github.com/dansailer/mise-ghe-plugin/pull/29)).
+- An archive suffix always outranks a raw binary with the same OS and architecture ([#30](https://github.com/dansailer/mise-ghe-plugin/pull/30)).
+- A release whose only asset has no OS or architecture in its name is installed. Several unlabelled assets still require `asset_pattern` ([#29](https://github.com/dansailer/mise-ghe-plugin/pull/29)).
 
 ## [0.1.0] - 2026-12-15
 
@@ -38,5 +42,6 @@ First release. `ghe:org/repo` installs tools from GitHub Enterprise release asse
 - Infinite recursion when `gh` resolved to mise's own shim ([#3](https://github.com/dansailer/mise-ghe-plugin/pull/3)). When `github-cli` is configured, mise installs it first and puts the real `gh` on `PATH` ([#22](https://github.com/dansailer/mise-ghe-plugin/pull/22)).
 - Raw binaries on Windows are installed with an executable extension ([#21](https://github.com/dansailer/mise-ghe-plugin/pull/21)).
 
-[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/dansailer/mise-ghe-plugin/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/dansailer/mise-ghe-plugin/releases/tag/v0.1.0
