@@ -12,56 +12,34 @@ Use `ghe:org/repo` to install internal tools from your GHE instance. For public 
 - GitHub Enterprise Server (`https://<host>/api/v3`), GitHub Enterprise Cloud with data residency (`https://api.<subdomain>.ghe.com`) or github.com (`https://api.github.com`).
 - Linux, macOS or Windows on x86-64 or Arm64.
 - Optional: the [GitHub CLI](https://cli.github.com) (`gh`) for authentication.
-- External programs, only when an asset needs them: `tar` for `.tar`/`.tar.zst` archives; `gzip`, `xz`, `bzip2` or `zstd` for single compressed binaries; `chmod` to mark installed binaries executable (not on Windows).
+- External programs, only when an asset needs them: `gzip`, `xz`, `bzip2` or `zstd` for single compressed binaries; `chmod` to mark installed binaries executable (not on Windows).
 
 ---
 
 ## Install
 
-```sh
-# 1. Install the plugin
-mise plugins install ghe "https://github.com/dansailer/mise-ghe-plugin"
-
-# 2. Set your GHE API URL
-mise config set --global env.MISE_GHE_API_URL "https://ghe.example.com/api/v3"
-
-# 3. Authenticate
-gh auth login --hostname ghe.example.com
-```
-
-To pin the plugin to a release instead of the default branch, append the tag. The same URL works in `[plugins]`:
-
-```sh
-mise plugins install ghe "https://github.com/dansailer/mise-ghe-plugin#v0.1.0"
-```
-
-See the [releases](https://github.com/dansailer/mise-ghe-plugin/releases) for available tags.
-
----
-
-## Setup
-
 Add this to `~/.config/mise/config.toml` (your global mise config):
 
 ```toml
 [plugins]
-ghe = "https://github.com/dansailer/mise-ghe-plugin"
+ghe = "https://github.com/dansailer/mise-ghe-plugin#v0.1.0"
 
 [tools]
 github-cli = "latest"           # provides gh for authentication
-"ghe:myorg/mytool" = "1.2.3"   # add your tools here
+"ghe:myorg/mytool" = "1.2.3"
 
 [env]
 MISE_GHE_API_URL = "https://ghe.example.com/api/v3"
 ```
 
-For GitHub Enterprise Cloud with data residency, use `https://api.<subdomain>.ghe.com`. The plugin also accepts tokens and downloads for `<subdomain>.ghe.com`.
+`#v0.1.0` pins that release. Omit the tag to follow the default branch. Tags are listed in the [releases](https://github.com/dansailer/mise-ghe-plugin/releases).
 
-For one internal GHE host, set `MISE_GHE_API_URL` once globally. Each tool only needs its `org/repo` and version — no per-tool API URL.
+For GitHub Enterprise Cloud with data residency, set `MISE_GHE_API_URL` to `https://api.<subdomain>.ghe.com`.
 
-Then install:
+One API URL covers every tool on that host. A tool only needs its `org/repo` and version.
 
 ```sh
+gh auth login --hostname ghe.example.com
 mise install
 ```
 
@@ -69,14 +47,14 @@ mise install
 
 ## Authentication
 
-The plugin resolves credentials in this order. Each token is only sent to the host and port it belongs to. A download URL on another port is refused.
+The plugin resolves credentials in this order. Each token is sent only to the host and port in [Security](#security). A download URL on another port is refused.
 
 | Priority | Source | Sent to |
 |----------|--------|---------|
-| 1 | Tool option `token` (avoid: never commit a token in `mise.toml`) | that tool's `api_url` |
-| 2 | `MISE_GITHUB_ENTERPRISE_TOKEN`, then `MISE_GHE_TOKEN` | the host of `MISE_GHE_API_URL` / `GHE_API_URL`, and hosts listed in `MISE_GHE_TOKEN_HOSTS` |
-| 3 | `gh auth token` for the API hostname (recommended) | the host gh issued it for |
-| 4 | `MISE_GITHUB_TOKEN`, then `GITHUB_TOKEN`, then `GITHUB_API_TOKEN` | `github.com`, the GitHub Actions server (`GITHUB_SERVER_URL`, so a GHES runner's `GITHUB_TOKEN` works), or the GHE hosts from row 2 when `MISE_GHE_ALLOW_GITHUB_TOKEN=1` |
+| 1 | Tool option `token` (avoid: never commit a token in `mise.toml`) | that tool's `api_url` ([Security](#security)) |
+| 2 | `MISE_GITHUB_ENTERPRISE_TOKEN`, then `MISE_GHE_TOKEN` | the host of `MISE_GHE_API_URL`, and hosts listed in `MISE_GHE_TOKEN_HOSTS` ([Security](#security)) |
+| 3 | `gh auth token` for the API hostname (recommended) | the host gh issued it for ([Security](#security)) |
+| 4 | `MISE_GITHUB_TOKEN`, then `GITHUB_TOKEN`, then `GITHUB_API_TOKEN` | `github.com`, the GitHub Actions server (`GITHUB_SERVER_URL`, so a GHES runner's `GITHUB_TOKEN` works), or the hosts from row 2 when `MISE_GHE_ALLOW_GITHUB_TOKEN=1` ([Security](#security)) |
 
 When a token variable is set but withheld from a host, mise prints a warning naming the variable (never its value) and how to allow it.
 
@@ -99,7 +77,7 @@ gh auth login --hostname ghe.example.com
 
 ### gh not found
 
-If `github-cli` is in your mise config (as in [Setup](#setup)), the plugin declares it as a dependency: mise installs it first and puts its real `gh` binary on `PATH` for the plugin. Otherwise the plugin uses the `gh` on your `PATH`. mise's shims are never used, because they re-enter mise.
+If `github-cli` is in your mise config (as in [Install](#install)), the plugin declares it as a dependency: mise installs it first and puts its real `gh` binary on `PATH` for the plugin. Otherwise the plugin uses the `gh` on your `PATH`. mise's shims are never used, because they re-enter mise.
 
 gh finds its own login in its standard config directory (`$XDG_CONFIG_HOME/gh` or `~/.config/gh` on Linux and macOS, `%APPDATA%\GitHub CLI` on Windows). Only if the hook environment has none of `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME` or `APPDATA` does the plugin look for those directories above the mise data directory. `gh auth token` is given 15 seconds.
 
@@ -116,8 +94,7 @@ GH_CONFIG_DIR = "/custom/path/to/gh-config"
 
 | Variable | When required | Purpose |
 |----------|--------------|---------|
-| `MISE_GHE_API_URL` | Always (unless `api_url` set per tool) | GHE API root, e.g. `https://ghe.example.com/api/v3` |
-| `GHE_API_URL` | — | Fallback if `MISE_GHE_API_URL` is unset |
+| `MISE_GHE_API_URL` | Always (unless `api_url` set per tool) | GHE API root, e.g. `https://ghe.example.com/api/v3`. `GHE_API_URL` is the same setting, older name. |
 | `GH_CONFIG_DIR` | Non-standard gh setup | Directory containing `hosts.yml` |
 | `MISE_GITHUB_ENTERPRISE_TOKEN` | Private repos, no `gh` login | Preferred explicit token |
 | `MISE_GHE_TOKEN` | Private repos, no `gh` login | Fallback token |
@@ -132,7 +109,7 @@ GH_CONFIG_DIR = "/custom/path/to/gh-config"
 
 ## Tool options
 
-Supported release assets: archives (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.zip`; `.tar` and `.tar.zst` via the system `tar`), single compressed binaries (`.gz`, `.xz`, `.bz2`, `.zst`, decompressed with the matching tool; not on Windows), and raw binaries. Archives are extracted with one top-level directory stripped; single binaries are installed as `bin` (default: the repo name). System tar refuses members that are absolute, contain `..`, or are symlinks or hard links.
+Supported release assets: archives (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz`/`.tbz2`, `.zip`), single compressed binaries (`.gz`, `.xz`, `.bz2`, `.zst`; not on Windows), and raw binaries. Archives are extracted with one top-level directory stripped. A single binary is installed as `bin` (default: the repo name).
 
 | Option | Purpose |
 |--------|---------|
@@ -144,7 +121,7 @@ Supported release assets: archives (`.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz
 | `token` | Per-tool token (use env vars instead) |
 | `verify` | `auto`, `required` or `off`; overrides `MISE_GHE_VERIFY` for this tool |
 
-Versions are the release tags with one leading `v`/`V` removed when a digit follows (`v1.2.3` → `1.2.3`; `jq-1.7.1` stays). Drafts are never listed, prereleases only with `prerelease = true`. `latest` is the release GitHub marks as *Latest*.
+Versions are the release tags with one leading `v`/`V` removed when a digit follows (`v1.2.3` → `1.2.3`; `jq-1.7.1` stays). `mise ls-remote` lists non-draft versions oldest → newest. Prereleases appear only with `prerelease = true`. `latest` is the release GitHub marks as *Latest*.
 
 ### Examples
 
@@ -172,8 +149,6 @@ ghe:org/repo[api_url=https://ghe.other.example/api/v3]@latest
 
 All other tools continue to use the global `MISE_GHE_API_URL`.
 
-`ls-remote` lists non-draft versions oldest → newest and strips a leading `v` (`v1.2.3` → `1.2.3`).
-
 ### How the release asset is chosen
 
 Asset names are split into tokens (`tool_2.0_linux_amd64.tar.gz` → `tool`, `2.0`, `linux`, `amd64`), and the plugin picks the best-scoring asset for the current platform:
@@ -184,7 +159,7 @@ Asset names are split into tokens (`tool_2.0_linux_amd64.tar.gz` → `tool`, `2.
 - A native architecture beats a universal macOS binary (`universal`, `darwin_all`), which beats an emulated one: `amd64` on Apple Silicon (Rosetta 2) and `amd64`/`x86` on Windows on Arm.
 - Archives are preferred over bare binaries, `msvc` over `gnu` on Windows, and glibc over `musl` builds. Names with `debug`/`test` tokens score lower.
 
-If the choice is wrong, set `asset_pattern` (alias `matching`): only assets whose name contains that substring are considered, and they may be for another OS or architecture.
+If the choice is wrong, set `asset_pattern`: only assets whose name contains that substring are considered, and they may be for another OS or architecture.
 
 ---
 
@@ -228,7 +203,7 @@ Run the command again with `MISE_DEBUG=1` to see the API URL, the chosen release
 
 ## Security
 
-- Tokens are only sent over HTTPS, and only to the host and port they belong to (see [Authentication](#authentication)). Asset downloads must use that same host and port. `api.github.com` also accepts `github.com`, and `api.<tenant>.ghe.com` also accepts `<tenant>.ghe.com`. Other `api.` names are different hosts.
+- A token is sent only over HTTPS, and only to the API host and port. A download must use that same host and port. `api.github.com` is paired with `github.com`, and `api.<tenant>.ghe.com` is paired with `<tenant>.ghe.com`. Other `api.` names are different hosts. Which credential is used is in [Authentication](#authentication).
 - The tool option `token` ends up in `mise.toml`. Prefer `gh auth login` or an environment variable, and never commit a token.
 - Release assets are installed as published. Only install from repositories you trust.
 
@@ -238,12 +213,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Development
 
-```sh
-lua5.1 test/ghe_check.lua    # offline unit tests (Lua 5.1)
-luacheck .                   # lint, configured in .luacheckrc
-```
-
-CI runs both, plus an install smoke test with mise on Linux, macOS and Windows. See [CONTRIBUTING.md](CONTRIBUTING.md) for testing against a real GitHub Enterprise instance.
+Tests, lint, and checks against a real GitHub Enterprise host are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

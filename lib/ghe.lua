@@ -67,14 +67,13 @@ local EMULATED_ARCH = {
 -- Tokens marking a binary that runs on every architecture of its OS.
 local UNIVERSAL_TOKENS = { "universal", "universal2" }
 
--- Suffixes identifying metadata sidecars and extractable archives.
+-- Suffixes identifying metadata sidecars. These are never installed.
 -- stylua: ignore
 local SIDECAR_SUFFIXES = {
     ".sha256", ".sha256sum", ".sha512", ".sha512sum", ".sha1", ".md5", ".b3",
     ".asc", ".sig", ".minisig", ".pem", ".crt", ".cert", ".pub", ".sigstore", ".intoto.jsonl",
     ".json", ".txt", ".sbom", ".spdx", ".cdx",
 }
-local ARCHIVE_SUFFIXES = { ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".zip", ".tar" }
 
 -- OS installer packages; this plugin cannot install them, so they are never selected.
 -- stylua: ignore
@@ -82,8 +81,59 @@ local PACKAGE_SUFFIXES = {
     ".deb", ".rpm", ".apk", ".pkg", ".dmg", ".msi", ".msix", ".appx", ".snap", ".flatpak", ".nupkg",
 }
 
--- Suffixes removed before tokenizing so "amd64.tar.gz" yields the token "amd64".
-local STRIP_SUFFIXES = { ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".zst", ".zip", ".7z", ".exe" }
+-- How the installer handles each asset suffix, longest suffixes first.
+-- mise's archiver only extracts names ending (case-sensitively) in .tar.gz,
+-- .tar.xz, .tar.bz2 or .zip, so aliases such as .tgz are renamed to the
+-- canonical suffix first. Single compressed binaries use the matching
+-- decompressor. Plain .tar, .tar.zst and .tzst stay in this table so they
+-- fail as an unsupported format instead of being installed as raw binaries.
+local ASSET_FORMATS = {
+    { suffix = ".tar.gz", kind = "archiver", ext = ".tar.gz" },
+    { suffix = ".tar.xz", kind = "archiver", ext = ".tar.xz" },
+    { suffix = ".tar.bz2", kind = "archiver", ext = ".tar.bz2" },
+    { suffix = ".tar.zst", kind = "unsupported" },
+    { suffix = ".tgz", kind = "archiver", ext = ".tar.gz" },
+    { suffix = ".txz", kind = "archiver", ext = ".tar.xz" },
+    { suffix = ".tbz2", kind = "archiver", ext = ".tar.bz2" },
+    { suffix = ".tbz", kind = "archiver", ext = ".tar.bz2" },
+    { suffix = ".tzst", kind = "unsupported" },
+    { suffix = ".zip", kind = "archiver", ext = ".zip" },
+    { suffix = ".tar", kind = "unsupported" },
+    { suffix = ".gz", kind = "compressed", tool = "gzip" },
+    { suffix = ".xz", kind = "compressed", tool = "xz" },
+    { suffix = ".bz2", kind = "compressed", tool = "bzip2" },
+    { suffix = ".zst", kind = "compressed", tool = "zstd" },
+    { suffix = ".7z", kind = "unsupported" },
+    { suffix = ".rar", kind = "unsupported" },
+}
+
+-- Suffixes removed before tokenizing, longest first, so ".tar.gz" is removed
+-- before ".gz". Every known format, plus ".exe" and the inner pieces of a
+-- compound archive name.
+local STRIP_SUFFIXES
+do
+    local seen = {}
+    local list = {}
+    local function add(suffix)
+        if not seen[suffix] then
+            seen[suffix] = true
+            table.insert(list, suffix)
+        end
+    end
+    for _, format in ipairs(ASSET_FORMATS) do
+        add(format.suffix)
+    end
+    add(".exe")
+    add(".tar")
+    add(".gz")
+    add(".xz")
+    add(".bz2")
+    add(".zst")
+    table.sort(list, function(a, b)
+        return #a > #b
+    end)
+    STRIP_SUFFIXES = list
+end
 
 -- Name tokens that mark an asset as unlikely to be the wanted binary.
 local PENALIZED_TOKENS = { "debug", "dbg", "test", "tests", "symbols" }
@@ -911,8 +961,12 @@ local function score_asset(name, os_type, arch_group)
     if has_token(tokens, PENALIZED_TOKENS) then
         score = score - 40
     end
-    if any_suffix(name, ARCHIVE_SUFFIXES) then
-        score = score + 10
+    local lower_name = name:lower()
+    for _, format in ipairs(ASSET_FORMATS) do
+        if format.kind == "archiver" and #lower_name > #format.suffix and ends_with(lower_name, format.suffix) then
+            score = score + 10
+            break
+        end
     end
     local unlabelled = os_kind == "none" and arch_kind == "none"
     local acceptable = os_kind ~= "foreign" and arch_kind ~= "foreign" and (os_kind == "native" or arch_kind ~= "none")
@@ -1080,33 +1134,8 @@ function M.get_release(api_url, owner, repo, version, token)
     return M.find_release(M.list_releases(api_url, owner, repo, token), version)
 end
 
--- How the installer handles each asset suffix, longest suffixes first.
--- mise's archiver only extracts names ending (case-sensitively) in .tar.gz,
--- .tar.xz, .tar.bz2 or .zip, so aliases such as .tgz are renamed to the
--- canonical suffix first. Other tarballs go through the system tar, and
--- single compressed binaries through the matching decompressor.
-local ASSET_FORMATS = {
-    { suffix = ".tar.gz", kind = "archiver", ext = ".tar.gz" },
-    { suffix = ".tar.xz", kind = "archiver", ext = ".tar.xz" },
-    { suffix = ".tar.bz2", kind = "archiver", ext = ".tar.bz2" },
-    { suffix = ".tar.zst", kind = "tar" },
-    { suffix = ".tgz", kind = "archiver", ext = ".tar.gz" },
-    { suffix = ".txz", kind = "archiver", ext = ".tar.xz" },
-    { suffix = ".tbz2", kind = "archiver", ext = ".tar.bz2" },
-    { suffix = ".tbz", kind = "archiver", ext = ".tar.bz2" },
-    { suffix = ".tzst", kind = "tar" },
-    { suffix = ".zip", kind = "archiver", ext = ".zip" },
-    { suffix = ".tar", kind = "tar" },
-    { suffix = ".gz", kind = "compressed", tool = "gzip" },
-    { suffix = ".xz", kind = "compressed", tool = "xz" },
-    { suffix = ".bz2", kind = "compressed", tool = "bzip2" },
-    { suffix = ".zst", kind = "compressed", tool = "zstd" },
-    { suffix = ".7z", kind = "unsupported" },
-    { suffix = ".rar", kind = "unsupported" },
-}
-
 --- Return how an asset is installed: a table with `suffix` and `kind`
--- ("archiver", "tar", "compressed" or "unsupported"), or nil for a raw binary.
+-- ("archiver", "compressed" or "unsupported"), or nil for a raw binary.
 function M.asset_format(name)
     if type(name) ~= "string" then
         return nil
@@ -1118,12 +1147,6 @@ function M.asset_format(name)
         end
     end
     return nil
-end
-
---- Identify archive formats that the installer knows how to extract.
-function M.is_archive(name)
-    local format = M.asset_format(name)
-    return format ~= nil and (format.kind == "archiver" or format.kind == "tar")
 end
 
 --- Strip path components from an asset name and reject unusable filenames.
@@ -1366,114 +1389,6 @@ function M.verify_asset(path, asset, assets, mode, dir, token, api_url)
     return source
 end
 
--- LC_ALL=C dates in `tar -tv` output, followed by the member name.
--- GNU tar and bsdtar both print "Jan  1  1970 " or "Dec 15 20:36 ".
--- ISO timestamps show up with --full-time and on some builds.
-local TAR_DATE_PATTERNS = {
-    "%a%a%a%s+%d%d?%s+%d%d:%d%d:%d%d%s+",
-    "%a%a%a%s+%d%d?%s+%d%d:%d%d%s+",
-    "%a%a%a%s+%d%d?%s+%d%d%d%d%s+",
-    "%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d:%d%d%s+",
-    "%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d%s+",
-}
-
--- Split one `tar -tv` line into its type character and member path.
-local function tar_verbose_member(line)
-    local path_at = nil
-    for _, pat in ipairs(TAR_DATE_PATTERNS) do
-        local _, finish = line:find(pat)
-        if finish and (not path_at or finish < path_at) then
-            path_at = finish
-        end
-    end
-    if not path_at or path_at >= #line then
-        return nil, nil
-    end
-    return line:sub(1, 1), line:sub(path_at + 1)
-end
-
--- Reason a member must not be extracted, or nil when it may.
--- Links are refused: system tar may write a later member through a symlink.
--- Absolute paths and ".." are refused even when that tar would strip them.
-local function unsafe_archive_member(kind, path)
-    if kind == "l" then
-        return "symlink"
-    end
-    if kind == "h" then
-        return "hard link"
-    end
-    if kind ~= "-" and kind ~= "d" then
-        return "special file"
-    end
-    local normalized = path:gsub("\\", "/")
-    while normalized:sub(1, 2) == "./" do
-        normalized = normalized:sub(3)
-    end
-    if normalized == "" or normalized == "." then
-        return nil
-    end
-    if normalized:sub(1, 1) == "/" or normalized:match("^%a:") then
-        return "absolute path"
-    end
-    for comp in normalized:gmatch("[^/]+") do
-        if comp == ".." then
-            return "path contains .."
-        end
-    end
-    return nil
-end
-
-local function member_for_strip(path)
-    path = path:gsub("\\", "/")
-    while path:sub(1, 2) == "./" do
-        path = path:sub(3)
-    end
-    return path
-end
-
--- Extract a tarball mise's archiver cannot read (.tar, .tar.zst) with the
--- system tar (bsdtar on Windows 10+). Every member is checked before
--- extraction. Like the archiver's strip_components = 1, a single top-level
--- directory is stripped; root-level files are kept.
-local function extract_with_tar(archive, dest)
-    local cmd = require("cmd")
-    local env = { MISE_GHE_ARCHIVE = archive, MISE_GHE_DEST = dest, LC_ALL = "C" }
-    local list_cmd = is_windows() and 'tar -tvf "%MISE_GHE_ARCHIVE%"' or 'tar -tvf "$MISE_GHE_ARCHIVE"'
-    local ok, listing = pcall(cmd.exec, list_cmd, { env = env })
-    if not ok then
-        local hint = " with tar (is tar, and zstd for .zst, on PATH?): "
-        error("Failed to read " .. archive .. hint .. tostring(listing))
-    end
-    local top, strip = nil, true
-    for entry in tostring(listing):gmatch("[^\r\n]+") do
-        local kind, path = tar_verbose_member(entry)
-        if not path then
-            error("Refusing to extract " .. archive .. ": could not parse tar member listing")
-        end
-        local reason = unsafe_archive_member(kind, path)
-        if reason then
-            error("Refusing to extract " .. archive .. ": " .. reason .. ": " .. path)
-        end
-        local normalized = member_for_strip(path)
-        if normalized ~= "" and normalized ~= "." then
-            local first = normalized:match("^([^/]+)/")
-            if not first or (top and first ~= top) then
-                strip = false
-            else
-                top = first
-            end
-        end
-    end
-    strip = strip and top ~= nil
-    local flags = strip and " --strip-components=1" or ""
-    local extract_cmd = is_windows() and ('tar -xf "%MISE_GHE_ARCHIVE%" -C "%MISE_GHE_DEST%"' .. flags)
-        or ('tar -xf "$MISE_GHE_ARCHIVE" -C "$MISE_GHE_DEST"' .. flags)
-    local extracted, err = pcall(cmd.exec, extract_cmd, { env = env })
-    if not extracted then
-        error("Failed to extract " .. archive .. " with tar: " .. tostring(err))
-    end
-end
-
 -- Decompress a single compressed binary (.gz, .xz, .bz2, .zst) to dest.
 local function decompress_single(format, source, dest)
     if is_windows() then
@@ -1504,7 +1419,7 @@ function M.install_asset(path, install_path, options, repo)
                 .. format.suffix
                 .. ": "
                 .. path
-                .. ". Supported: .tar.gz/.tgz, .tar.xz/.txz, .tar.bz2/.tbz2, .zip, .tar, .tar.zst,"
+                .. ". Supported: .tar.gz/.tgz, .tar.xz/.txz, .tar.bz2/.tbz/.tbz2, .zip,"
                 .. " single .gz/.xz/.bz2/.zst files and raw binaries. Set asset_pattern to choose another asset."
         )
     end
@@ -1516,10 +1431,6 @@ function M.install_asset(path, install_path, options, repo)
             archive = canonical
         end
         require("archiver").decompress(archive, install_path, { strip_components = 1 })
-        return
-    end
-    if format and format.kind == "tar" then
-        extract_with_tar(path, install_path)
         return
     end
     local dest = file.join_path(install_path, M.bin_name(options, repo, M.safe_filename(path)))
