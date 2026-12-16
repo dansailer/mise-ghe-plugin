@@ -2,10 +2,14 @@
 # End-to-end smoke test: install tools through this plugin with an isolated mise.
 #
 #   test/smoke.sh 'ghe:BurntSushi/ripgrep@14.1.1=rg' 'ghe:cli/cli@2.63.0=gh'
+#   test/smoke.sh 'ghe:jqlang/jq@jq-1.7.1=jq' 'ghec:junegunn/fzf@0.56.3=fzf'
 #
 # Each argument is <tool@version>=<binary>; the binary must answer --version.
-# The API defaults to public github.com, so no GitHub Enterprise is needed. Set
-# MISE_GHE_TOKEN (e.g. to the Actions token) to avoid anonymous rate limits.
+# The plugin is linked under each name the arguments use (ghe, ghec, ...).
+# The API defaults to public github.com, so no GitHub Enterprise is needed.
+# Another instance defaults to MISE_GHE_API_URL and MISE_GHE_TOKEN unless its
+# MISE_<NAME>_API_URL / MISE_<NAME>_TOKEN is set. Set MISE_GHE_TOKEN (e.g. to
+# the Actions token) to avoid anonymous rate limits.
 set -euo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -16,6 +20,14 @@ fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+
+# A shell with `mise activate` records the variables its config exported in
+# __MISE_DIFF, and mise reverts them when it runs with another config, as it
+# does here. Forget that state, and keep its shims off PATH so a gh shim
+# cannot re-enter the user's own mise.
+unset __MISE_DIFF __MISE_SESSION __MISE_ORIG_PATH __MISE_WATCH
+PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/mise/shims$' | paste -sd: -)"
+export PATH
 
 # mise on Windows is a native program; hand it Windows paths under Git Bash.
 native_path() {
@@ -42,7 +54,27 @@ export MISE_CACHE_DIR MISE_STATE_DIR MISE_GHE_API_URL MISE_YES
 
 cd "$tmp/project"
 mise --version
-mise plugins link ghe "$(native_path "$root")"
+# Link the plugin under every name the arguments use (ghe:..., ghec:...), as a
+# user with several GitHub instances installs it more than once.
+linked=" "
+for spec in "$@"; do
+    name="${spec%%:*}"
+    case "$linked" in
+    *" $name "*) ;;
+    *)
+        mise plugins link "$name" "$(native_path "$root")"
+        linked="$linked$name "
+        # Each instance reads MISE_<NAME>_API_URL and MISE_<NAME>_TOKEN.
+        prefix="MISE_$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]\n' '_')"
+        url_var="${prefix}_API_URL"
+        token_var="${prefix}_TOKEN"
+        export "$url_var=${!url_var:-$MISE_GHE_API_URL}"
+        if [ -n "${MISE_GHE_TOKEN:-}" ]; then
+            export "$token_var=${!token_var:-$MISE_GHE_TOKEN}"
+        fi
+        ;;
+    esac
+done
 
 for spec in "$@"; do
     tool="${spec%=*}"

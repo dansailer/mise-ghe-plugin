@@ -14,44 +14,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: lunarmodules/luacheck@v1
-
-  unit:
+  # The same tasks as `mise run check` locally, with the tools from mise.toml.
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      # Build Lua 5.1 from the official GitHub mirror: no lua.org or apt
-      # mirror access needed (both were unreachable from runners).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - run: mise run check
+      # mise embeds PUC Lua 5.1; LuaJIT accepts a few things it does not. Build
+      # it from the official GitHub mirror (lua.org and apt mirrors were
+      # unreachable from runners) and run the unit tests on it too.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lua/lua
           ref: v5.1.1
           path: .lua-src
-      - name: Build Lua 5.1
+          persist-credentials: false
+      - name: Unit tests on PUC Lua 5.1
         run: |
-          cd .lua-src
-          gcc -O2 -w -DLUA_USE_POSIX -o lua *.c -lm
-          ./lua -v
-      - run: .lua-src/lua test/ghe_check.lua
-      - name: Syntax check
-        run: |
+          (cd .lua-src && gcc -O2 -w -DLUA_USE_POSIX -o lua ./*.c -lm)
           for f in metadata.lua lib/*.lua hooks/*.lua; do
             .lua-src/lua -e "assert(loadfile('$f'))"
           done
+          LUA=.lua-src/lua mise run test
 
   smoke:
-    name: smoke (${{ matrix.os }})
-    needs: [lint, unit]
+    name: smoke (${{ matrix.os }}, mise ${{ matrix.mise || 'latest' }})
+    needs: [check]
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
+        # Each entry is <tool>=<binary>. The cases cover: an archive with one
+        # top-level directory (ripgrep), a raw binary (jq), files at the
+        # archive root (fzf), several top-level directories (goreleaser), a
+        # single .gz binary (tree-sitter), a glob asset_pattern with templates
+        # (gh), rename_exe (ripgrep 14.1.0) and a second plugin instance (ghec:,
+        # which test/smoke.sh links and points at the same API).
         include:
           - os: ubuntu-latest
             tools: >-
@@ -59,27 +61,50 @@ jobs:
               ghe:jqlang/jq@jq-1.7.1=jq
               ghe:cli/cli@2.63.0=gh
               ghe:tree-sitter/tree-sitter@0.24.4=tree-sitter
+              ghe:junegunn/fzf@0.56.3=fzf
+              ghe:goreleaser/goreleaser@2.5.0=goreleaser
+              ghe:cli/cli[asset_pattern=gh_*_{{os(macos='macOS')}}_{{arch(x64='amd64')}}.*]@2.62.0=gh
+              ghe:BurntSushi/ripgrep[rename_exe=ripgrep]@14.1.0=ripgrep
+              ghec:jqlang/jq@jq-1.7.1=jq
+          # Oldest supported mise: no checksum module, file.remove or file.mkdir.
+          - os: ubuntu-latest
+            mise: 2026.11.0
+            tools: >-
+              ghe:BurntSushi/ripgrep@14.1.1=rg
+              ghe:jqlang/jq@jq-1.7.1=jq
+              ghe:junegunn/fzf@0.56.3=fzf
+              ghe:goreleaser/goreleaser@2.5.0=goreleaser
           - os: ubuntu-24.04-arm
             tools: >-
               ghe:BurntSushi/ripgrep@14.1.1=rg
               ghe:jqlang/jq@jq-1.7.1=jq
               ghe:cli/cli@2.63.0=gh
+              ghe:junegunn/fzf@0.56.3=fzf
           - os: macos-latest
             tools: >-
               ghe:BurntSushi/ripgrep@14.1.1=rg
               ghe:jqlang/jq@jq-1.7.1=jq
               ghe:cli/cli@2.63.0=gh
               ghe:tree-sitter/tree-sitter@0.24.4=tree-sitter
+              ghe:junegunn/fzf@0.56.3=fzf
+              ghe:cli/cli[asset_pattern=gh_*_{{os(macos='macOS')}}_{{arch(x64='amd64')}}.*]@2.62.0=gh
           - os: windows-latest
             tools: >-
               ghe:BurntSushi/ripgrep@14.1.1=rg
               ghe:jqlang/jq@jq-1.7.1=jq
               ghe:cli/cli@2.63.0=gh
+              ghe:junegunn/fzf@0.56.3=fzf
+              ghe:BurntSushi/ripgrep[rename_exe=ripgrep]@14.1.0=ripgrep
+              ghec:jqlang/jq@jq-1.7.1=jq
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      # Only mise itself: the smoke test runs it with its own isolated directories.
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: ${{ matrix.mise }}
           install: false
           cache: false
       - name: Install tools through the plugin
@@ -87,4 +112,9 @@ jobs:
         env:
           MISE_GHE_API_URL: https://api.github.com
           MISE_GHE_TOKEN: ${{ github.token }}
-        run: test/smoke.sh ${{ matrix.tools }}
+          # Through the environment, so the shell does not parse the quotes and
+          # parentheses in the templates; read splits the list into words.
+          SMOKE_TOOLS: ${{ matrix.tools }}
+        run: |
+          read -ra tools <<< "$SMOKE_TOOLS"
+          test/smoke.sh "${tools[@]}"

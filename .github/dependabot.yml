@@ -4,5 +4,9 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # Wait a week before proposing a new release, so a compromised or broken
+    # release is likely to be noticed and pulled first.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci

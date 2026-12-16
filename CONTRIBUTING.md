@@ -17,15 +17,28 @@ Thanks for helping. Bug reports, fixes and new asset formats are welcome.
 | `lib/ghe.lua` | All logic: API URL, tokens, release and asset selection, download, install |
 | `test/ghe_check.lua` | Offline unit tests; mise's Lua modules (`http`, `cmd`, `file`, ...) are stubbed |
 | `test/smoke.sh` | End-to-end install with a real mise, used by CI |
+| `mise.toml` | Development tools and tasks |
 
 The plugin runs in mise's embedded Lua 5.1. Only use the [mise Lua modules](https://mise.jdx.dev/plugin-lua-modules.html) and the Lua standard library.
 
 ## Checks
 
+The repository's `mise.toml` pins the tools (LuaJIT, stylua, luacheck, jactionlint, shellcheck) and defines the tasks. CI installs the same tools with [`jdx/mise-action`](https://github.com/jdx/mise-action) and runs the same tasks:
+
 ```sh
-lua5.1 test/ghe_check.lua    # unit tests
-luacheck .                   # lint (.luacheckrc)
+mise install            # once
+mise run check          # everything below, as CI runs it
+mise run test           # unit tests
+mise run lint           # luacheck
+mise run lint:actions   # jactionlint: workflows and dependabot.yml (shellcheck checks their run: scripts)
+mise run lint:shell     # shellcheck test/smoke.sh
+mise run fmt            # format with stylua (fmt:check only checks)
+mise run smoke          # end-to-end installs from public github.com (see below)
 ```
+
+Actions in the workflows are pinned to commit SHAs with the version in a comment; Dependabot updates them after a 7-day cooldown. jactionlint reports an unpinned action.
+
+luacheck publishes only a Linux binary. On macOS and Windows install it with `luarocks install luacheck` or `brew install luacheck`. The unit tests run on LuaJIT locally, which implements Lua 5.1; CI also runs them on PUC Lua 5.1 (`LUA=lua5.1 mise run test` does the same locally).
 
 For behaviour changes, add a test to `test/ghe_check.lua` that fails without your change.
 
@@ -39,12 +52,14 @@ export MISE_DATA_DIR=$PWD/.tmp/data MISE_CACHE_DIR=$PWD/.tmp/cache MISE_STATE_DI
 mise plugins link --force ghe .
 ```
 
-Public github.com repositories work for most checks (`MISE_GHE_API_URL=https://api.github.com`):
+Public github.com repositories work for most checks (`MISE_GHE_API_URL=https://api.github.com`). Set `MISE_GHE_TOKEN` (for example to `gh auth token --hostname github.com`) to avoid the anonymous rate limit:
 
 ```sh
 test/smoke.sh 'ghe:BurntSushi/ripgrep@14.1.1=rg' 'ghe:jqlang/jq@jq-1.7.1=jq'
 MISE_DEBUG=1 mise install ghe:BurntSushi/ripgrep@14.1.1
 ```
+
+The plugin is linked under every name the arguments use, so `test/smoke.sh 'ghe:jqlang/jq@jq-1.7.1=jq' 'ghec:junegunn/fzf@0.56.3=fzf'` also tests a second instance; it defaults to the same API URL and token unless `MISE_GHEC_API_URL` / `MISE_GHEC_TOKEN` are set. `test/smoke.sh` uses its own mise directories and ignores the state of a shell with `mise activate`, so it does not touch your setup.
 
 ### Against a real GitHub Enterprise Server
 
@@ -61,6 +76,7 @@ Expect:
 - `ls-remote` prints versions oldest → newest, without a leading `v` for `vX.Y.Z` tags.
 - `install` downloads the asset from the API asset URL with `Accept: application/octet-stream`, and sends the token only to an accepted host for `api_url` (see the README security section).
 - A private repository without a token fails with a 404 that says no token was sent.
+- A wrong owner or repository name fails with a message that says which part is wrong and suggests repositories with the same name.
 
 Never print or log a token, and never interpolate paths or tokens into `cmd.exec` command strings: pass them through `env`.
 

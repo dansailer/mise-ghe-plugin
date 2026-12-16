@@ -158,7 +158,7 @@ package.loaded.cmd = {
 }
 assert_eq(ghe.token_from_gh("https://ghe.example/api/v3"), "ghp_from_gh", "gh auth token")
 assert_eq(gh_calls[1], "ghe.example", "GH_HOST")
-if not os.getenv("MISE_GITHUB_ENTERPRISE_TOKEN") and not os.getenv("MISE_GHE_TOKEN") then
+if not os.getenv("MISE_GHE_TOKEN") then
     assert_eq(ghe.token({}, "https://ghe.example/api/v3"), "ghp_from_gh", "gh before generic GITHUB_TOKEN")
 end
 package.loaded.cmd = {
@@ -305,10 +305,16 @@ assert_eq(withheld, nil, "GHE token not sent to another api_url host")
 assert_eq(#warnings, 1, "withheld token is reported")
 assert_eq(warnings[1]:find("tok-a", 1, true), nil, "warning never contains the token")
 assert_eq(warnings[1]:find("MISE_GHE_TOKEN_HOSTS", 1, true) ~= nil, true, "warning explains the opt-in")
+-- 2.0.0 removed GHE_API_URL and MISE_GITHUB_ENTERPRISE_TOKEN.
 assert_eq(
     token_with_env({ GHE_API_URL = A_URL, MISE_GITHUB_ENTERPRISE_TOKEN = "tok-e" }, {}, A_URL),
-    "tok-e",
-    "GHE_API_URL also defines the token host"
+    nil,
+    "GHE_API_URL and MISE_GITHUB_ENTERPRISE_TOKEN are no longer read"
+)
+assert_eq(
+    token_with_env({ MISE_GHE_API_URL = A_URL, MISE_GITHUB_ENTERPRISE_TOKEN = "tok-e" }, {}, A_URL),
+    nil,
+    "MISE_GITHUB_ENTERPRISE_TOKEN is not sent even to the configured host"
 )
 assert_eq(
     token_with_env({ MISE_GHE_TOKEN = "tok-a" }, {}, A_URL),
@@ -354,6 +360,35 @@ assert_eq(
 )
 assert_eq(token_with_env(env_a, { token = "opt" }, B_URL), "opt", "explicit token option still wins")
 
+-- Withheld variables are only reported when no source supplied a token.
+do
+    local saved_getenv, saved_cmd, saved_log = os.getenv, package.loaded.cmd, package.loaded.log
+    local quiet = {}
+    local env = { MISE_GHE_API_URL = A_URL, MISE_GHE_TOKEN = "tok-a", GITHUB_TOKEN = "gh-generic" }
+    os.getenv = function(name) -- luacheck: ignore 122
+        return env[name]
+    end
+    package.loaded.cmd = {
+        exec = function()
+            return "ghp_from_gh\n"
+        end,
+    }
+    package.loaded.log = {
+        warn = function(msg)
+            table.insert(quiet, msg)
+        end,
+    }
+    local tok = ghe.token({}, B_URL)
+    os.getenv = saved_getenv -- luacheck: ignore 122
+    package.loaded.cmd, package.loaded.log = saved_cmd, saved_log
+    assert_eq(tok, "ghp_from_gh", "gh token for a per-tool api_url host")
+    assert_eq(#quiet, 0, "no withheld-token warnings when gh supplied a token")
+end
+do
+    local _, both = token_with_env({ MISE_GHE_API_URL = A_URL, MISE_GHE_TOKEN = "t", GITHUB_TOKEN = "g" }, {}, B_URL)
+    assert_eq(#both, 2, "both withheld variables reported when no token was found")
+end
+
 -- Generic GitHub tokens.
 local env_generic = { MISE_GHE_API_URL = A_URL, GITHUB_TOKEN = "gh-generic" }
 local generic, generic_warnings = token_with_env(env_generic, {}, A_URL)
@@ -393,6 +428,145 @@ assert_eq(
     "tok-a",
     "GHE token preferred over generic"
 )
+
+-- Several instances: the same plugin installed as ghe and as ghec reads only
+-- the variables of the name it was installed under.
+do
+    local function as_instance(name, fn)
+        local saved, saved_file = RUNTIME, package.loaded.file
+        RUNTIME = { osType = "linux", archType = "amd64", pluginDirPath = "/data/mise/plugins/" .. name }
+        -- gh config discovery looks above the plugin directory when HOME is unset.
+        package.loaded.file = {
+            join_path = function(...)
+                return table.concat({ ... }, "/")
+            end,
+            exists = function()
+                return false
+            end,
+        }
+        local ok, a, b = pcall(fn)
+        RUNTIME, package.loaded.file = saved, saved_file
+        if not ok then
+            error(a, 0)
+        end
+        return a, b
+    end
+    local GHES = "https://github.corp.example/api/v3"
+    local GHEC = "https://api.corp.ghe.com"
+    local env = {
+        MISE_GHE_API_URL = GHES,
+        MISE_GHE_TOKEN = "tok-ghes",
+        MISE_GHEC_API_URL = GHEC,
+        MISE_GHEC_TOKEN = "tok-ghec",
+        MISE_GHEC_VERIFY = "required",
+    }
+    local saved_getenv = os.getenv
+    os.getenv = function(k) -- luacheck: ignore 122
+        return env[k]
+    end
+    local ok, err = pcall(function()
+        assert_eq(as_instance("ghe", ghe.instance_name), "ghe", "instance name from plugin dir")
+        assert_eq(as_instance("ghec", ghe.instance_name), "ghec", "second instance name")
+        assert_eq(ghe.instance_name(), "ghe", "unknown plugin dir falls back to ghe")
+        assert_eq(
+            as_instance("ghec", function()
+                return ghe.env_name("API_URL")
+            end),
+            "MISE_GHEC_API_URL",
+            "variable name per instance"
+        )
+        assert_eq(
+            as_instance("ghe-cloud.eu", function()
+                return ghe.env_name("TOKEN")
+            end),
+            "MISE_GHE_CLOUD_EU_TOKEN",
+            "other characters become _"
+        )
+        assert_eq(
+            as_instance("ghe", function()
+                return ghe.api_url({})
+            end),
+            GHES,
+            "ghe reads MISE_GHE_API_URL"
+        )
+        assert_eq(
+            as_instance("ghec", function()
+                return ghe.api_url({})
+            end),
+            GHEC,
+            "ghec reads MISE_GHEC_API_URL"
+        )
+        assert_eq(
+            as_instance("ghec", function()
+                return ghe.verify_mode({})
+            end),
+            "required",
+            "ghec reads MISE_GHEC_VERIFY"
+        )
+        assert_eq(
+            as_instance("ghe", function()
+                return ghe.verify_mode({})
+            end),
+            "auto",
+            "ghe does not read MISE_GHEC_VERIFY"
+        )
+    end)
+    os.getenv = saved_getenv -- luacheck: ignore 122
+    if not ok then
+        error(err, 0)
+    end
+
+    -- Tokens never cross instances, also when one instance's tool points at
+    -- the other instance's host.
+    local function token_as(name, api_url, tool_env)
+        return as_instance(name, function()
+            return token_with_env(tool_env or env, {}, api_url)
+        end)
+    end
+    assert_eq(token_as("ghe", GHES), "tok-ghes", "ghe token for the ghe host")
+    assert_eq(token_as("ghec", GHEC), "tok-ghec", "ghec token for the ghec host")
+    assert_eq(token_as("ghec", "https://corp.ghe.com/api/v3"), "tok-ghec", "ghe.com web host is the same tenant")
+    local crossed, crossed_warnings = token_as("ghe", GHEC)
+    assert_eq(crossed, nil, "ghe token not sent to the ghec host")
+    assert(crossed_warnings[1]:find("MISE_GHE_TOKEN is set but not sent to api.corp.ghe.com", 1, true))
+    assert(crossed_warnings[1]:find("add it to MISE_GHE_TOKEN_HOSTS", 1, true), crossed_warnings[1])
+    assert_eq(token_as("ghec", GHES), nil, "ghec token not sent to the ghe host")
+    assert_eq(
+        token_as("ghec", GHEC, { MISE_GHEC_API_URL = GHEC, MISE_GHE_TOKEN = "tok-ghes" }),
+        nil,
+        "ghec does not fall back to MISE_GHE_TOKEN"
+    )
+    assert_eq(
+        token_as("ghec", GHEC, { MISE_GHEC_API_URL = GHEC, MISE_GHEC_ALLOW_GITHUB_TOKEN = "1", GITHUB_TOKEN = "g" }),
+        "g",
+        "MISE_GHEC_ALLOW_GITHUB_TOKEN is per instance"
+    )
+    assert_eq(
+        token_as("ghec", GHEC, { MISE_GHEC_API_URL = GHEC, MISE_GHE_ALLOW_GITHUB_TOKEN = "1", GITHUB_TOKEN = "g" }),
+        nil,
+        "MISE_GHE_ALLOW_GITHUB_TOKEN does not apply to ghec"
+    )
+
+    -- Messages name the instance's own variables.
+    local function message_as(name, fn)
+        local saved = os.getenv
+        os.getenv = function() -- luacheck: ignore 122
+            return nil
+        end
+        local _, msg = pcall(as_instance, name, fn)
+        os.getenv = saved -- luacheck: ignore 122
+        return tostring(msg)
+    end
+    local m = message_as("ghec", function()
+        return ghe.api_url({})
+    end)
+    assert(m:find("environment variable MISE_GHEC_API_URL.", 1, true), m)
+    m = message_as("ghec", function()
+        error(ghe.http_error_message(GHEC .. "/repos/o/r/releases", 401, {}, "", true))
+    end)
+    assert(m:find("or set MISE_GHEC_TOKEN (Contents: read)", 1, true), m)
+    assert(not m:find("MISE_GHE_TOKEN", 1, true), "no other instance's variable: " .. m)
+end
 
 local h = ghe.headers(nil)
 assert_eq(h["User-Agent"], "mise-ghe-backend", "ua")
@@ -535,10 +709,13 @@ assert_err(function()
     pick_on("linux", "386", names_to_assets("tool-linux-x86_64.tar.gz"))
 end, "No matching release asset", "x86_64 is not 386")
 assert_eq(
-    pick_on("linux", "amd64", names_to_assets("tool-linux-arm64.tar.gz"), { asset_pattern = "arm64" }),
+    pick_on("linux", "amd64", names_to_assets("tool-linux-arm64.tar.gz"), { asset_pattern = "tool-linux-arm64*" }),
     "tool-linux-arm64.tar.gz",
-    "explicit pattern still allows a foreign arch"
+    "explicit asset_pattern still allows a foreign arch"
 )
+assert_err(function()
+    pick_on("linux", "amd64", names_to_assets("tool-linux-arm64.tar.gz"), { matching = "arm64" })
+end, "with matching = arm64", "matching only filters; a foreign arch is still rejected")
 -- Emulation and universal binaries.
 assert_eq(
     pick_on("darwin", "arm64", names_to_assets("tool-darwin-amd64.tar.gz")),
@@ -565,7 +742,7 @@ for _, pkg in ipairs({
     end, "OS packages", "package not selected: " .. pkg)
 end
 assert_err(function()
-    pick_on("linux", "amd64", names_to_assets("tool-linux-amd64.deb"), { asset_pattern = ".deb" })
+    pick_on("linux", "amd64", names_to_assets("tool-linux-amd64.deb"), { asset_pattern = "*.deb" })
 end, "OS packages", "pattern selecting a package errors")
 assert_eq(
     pick_on("linux", "amd64", names_to_assets("tool_1.0_amd64.deb tool-linux-amd64.tar.gz")),
@@ -616,6 +793,81 @@ assert_eq(
     "archive outranks raw binary"
 )
 
+-- asset_pattern is a whole-name glob, as in mise's github backend.
+assert_eq(ghe.glob_pattern("gh_*_linux_amd64.tar.gz"), "^gh_.*_linux_amd64%.tar%.gz$", "glob to Lua pattern")
+assert_eq(("a+b(1)%[x]"):match(ghe.glob_pattern("a+b(1)%[x]")), "a+b(1)%[x]", "glob escapes Lua magic")
+assert_eq(("tool-1"):match(ghe.glob_pattern("tool-?")), "tool-1", "? matches one character")
+assert_eq(("tool-12"):match(ghe.glob_pattern("tool-?")), nil, "? matches only one character")
+assert_eq(
+    pick_on("linux", "amd64", GH, { asset_pattern = "gh_*_macOS_arm64.zip" }),
+    "gh_2.63.0_macOS_arm64.zip",
+    "glob names an asset for another platform"
+)
+assert_err(function()
+    pick_on("linux", "amd64", GH, { asset_pattern = "linux_amd64" })
+end, "with asset_pattern = linux_amd64", "a glob must match the whole name, not a substring")
+assert_err(function()
+    pick_on("linux", "amd64", GH, { asset_pattern = "linux_amd64" })
+end, "or use matching for a substring", "1.x substring patterns get a migration hint")
+assert_err(function()
+    pick_on("linux", "amd64", GH, { asset_pattern = "GH_*_LINUX_AMD64.TAR.GZ" })
+end, "No matching release asset", "glob is case-sensitive, like the github backend")
+assert_eq(
+    pick_on("linux", "amd64", names_to_assets("tool-linux.tar.gz tool-linux.tar.gz.sha256 tool-linux-debug.tar.gz"), {
+        asset_pattern = "tool-linux*",
+    }),
+    "tool-linux.tar.gz",
+    "shortest matching name wins and sidecars are skipped"
+)
+assert_eq(
+    pick_on("linux", "amd64", GH, { asset_pattern = "gh_*_linux_amd64.tar.gz", matching = "arm64" }),
+    "gh_2.63.0_linux_amd64.tar.gz",
+    "asset_pattern wins over matching"
+)
+assert_eq(
+    pick_on("linux", "amd64", GH, { matching = "LINUX" }),
+    "gh_2.63.0_linux_amd64.tar.gz",
+    "matching filters case-insensitively, then picks the platform"
+)
+
+-- Templates in asset_pattern.
+local function expand_on(os_type, arch_type, text, version)
+    local saved = RUNTIME
+    RUNTIME = { osType = os_type, archType = arch_type }
+    local ok, res = pcall(ghe.expand_template, text, version)
+    RUNTIME = saved
+    if not ok then
+        error(res, 0)
+    end
+    return res
+end
+assert_eq(expand_on("linux", "amd64", "t_{{ version }}_{{ os() }}_{{ arch() }}", "1.2.3"), "t_1.2.3_linux_x64", "plain")
+assert_eq(expand_on("darwin", "arm64", "{{os()}}-{{arch()}}"), "macos-arm64", "mise names, no spaces")
+assert_eq(
+    expand_on("darwin", "arm64", '{{ os(macos="darwin") }}_{{ arch(x64="x86_64", arm64="aarch64") }}'),
+    "darwin_aarch64",
+    "keyword arguments rename values"
+)
+assert_eq(expand_on("linux", "amd64", "{{ arch(arm64='aarch64') }}"), "x64", "single quotes; unmatched key ignored")
+assert_err(function()
+    expand_on("linux", "amd64", "{{ libc() }}")
+end, "Unsupported template", "unknown template")
+assert_eq(
+    pick_on("linux", "amd64", GH, { asset_pattern = "gh_*_{{ os() }}_{{ arch(x64='amd64') }}.tar.gz" }),
+    "gh_2.63.0_linux_amd64.tar.gz",
+    "templates are expanded in pick_asset"
+)
+do
+    local saved = RUNTIME
+    RUNTIME = { osType = "linux", archType = "amd64" }
+    assert_eq(
+        ghe.pick_asset(GH, { asset_pattern = "gh_{{ version }}_linux_386.tar.gz" }, "2.63.0").name,
+        "gh_2.63.0_linux_386.tar.gz",
+        "{{ version }} in asset_pattern"
+    )
+    RUNTIME = saved
+end
+
 -- Asset formats and installation (#6).
 assert_eq(ghe.asset_format("a.tgz").ext, ".tar.gz", "tgz canonical")
 assert_eq(ghe.asset_format("a.TXZ").ext, ".tar.xz", "txz canonical")
@@ -632,65 +884,283 @@ assert_eq(ghe.asset_format("tool.7z").kind, "unsupported", "7z")
 assert_eq(ghe.asset_format("tool-linux-amd64"), nil, "raw binary")
 assert_eq(ghe.asset_format(".gz"), nil, "bare suffix is not a format")
 
--- install_asset with stubbed mise modules; records every call.
-local function with_install_stubs(os_type, fn)
+-- install_asset with stubbed mise modules and an in-memory filesystem.
+-- `fs` maps paths to { dir = true } or { mode = "644", head = "<first bytes>" }.
+-- archiver.decompress writes `archive_layout` (relative path -> entry) below
+-- the destination. Every call is recorded in order.
+local function with_install_stubs(os_type, fn, archive_layout)
     local calls = {}
+    local fs = {}
     local saved = {
         runtime = RUNTIME,
         file = package.loaded.file,
         archiver = package.loaded.archiver,
         cmd = package.loaded.cmd,
+        io_open = io.open,
     }
+    local function parent(path)
+        return path:match("^(.*)/[^/]+$")
+    end
+    local function put(path, entry)
+        local up = parent(path)
+        while up and up ~= "" and not fs[up] do
+            fs[up] = { dir = true }
+            up = parent(up)
+        end
+        fs[path] = entry
+    end
     RUNTIME = { osType = os_type, archType = "amd64" }
     package.loaded.file = {
         join_path = function(...)
             return table.concat({ ... }, "/")
         end,
+        exists = function(path)
+            return fs[path] ~= nil
+        end,
+        stat = function(path)
+            local e = fs[path]
+            if not e then
+                return nil
+            end
+            return { is_dir = e.dir == true, is_file = not e.dir, is_symlink = false, mode = e.mode }
+        end,
+        list = function(where)
+            local out = {}
+            for path in pairs(fs) do
+                if parent(path) == where then
+                    table.insert(out, path)
+                end
+            end
+            table.sort(out)
+            return out
+        end,
         move = function(from, to)
             table.insert(calls, "move " .. from .. " -> " .. to)
+            local moving = {}
+            for path, e in pairs(fs) do
+                if path == from or path:sub(1, #from + 1) == from .. "/" then
+                    moving[path] = e
+                end
+            end
+            for path in pairs(moving) do
+                fs[path] = nil
+            end
+            for path, e in pairs(moving) do
+                put(to .. path:sub(#from + 1), e)
+            end
+        end,
+        remove = function(path)
+            table.insert(calls, "remove " .. path)
+            fs[path] = nil
         end,
     }
     package.loaded.archiver = {
         decompress = function(archive, dest, opts)
-            local strip = tostring(opts.strip_components)
-            table.insert(calls, "decompress " .. archive .. " -> " .. dest .. " strip=" .. strip)
+            local strip = opts and opts.strip_components
+            table.insert(calls, "decompress " .. archive .. " -> " .. dest .. (strip and (" strip=" .. strip) or ""))
+            fs[dest] = { dir = true }
+            for rel, e in pairs(archive_layout or {}) do
+                if strip == 1 then
+                    rel = rel:match("^[^/]+/(.+)$") or rel
+                end
+                put(dest .. "/" .. rel, e)
+            end
         end,
     }
     package.loaded.cmd = {
-        exec = function(command)
+        exec = function(command, opts)
             if command:find("ghe", 1, true) or command:find("/dl/", 1, true) then
                 error("paths must be passed via env, not interpolated: " .. command)
             end
             table.insert(calls, "exec " .. command)
+            local target = opts and opts.env and opts.env.MISE_GHE_BIN
+            if target and fs[target] then
+                fs[target].mode = "755"
+            end
             return ""
         end,
     }
-    local ok, err = pcall(fn)
+    -- looks_executable reads the first bytes of a file.
+    io.open = function(path, mode) -- luacheck: ignore 122
+        local e = fs[path]
+        if e and not e.dir then
+            return {
+                read = function()
+                    return e.head or ""
+                end,
+                close = function() end,
+            }
+        end
+        return saved.io_open(path, mode)
+    end
+    for path, e in pairs({ ["/inst"] = { dir = true } }) do
+        fs[path] = e
+    end
+    local ok, err = pcall(fn, fs)
     RUNTIME = saved.runtime
     package.loaded.file = saved.file
     package.loaded.archiver = saved.archiver
     package.loaded.cmd = saved.cmd
+    io.open = saved.io_open -- luacheck: ignore 122
     if not ok then
         error(err, 0)
     end
-    return calls
+    return calls, fs
 end
 
-local calls = with_install_stubs("linux", function()
+-- Sorted list of the paths below /inst, for compact layout assertions.
+local function inst_tree(fs)
+    local out = {}
+    for path, e in pairs(fs) do
+        if path:sub(1, 6) == "/inst/" then
+            table.insert(out, path:sub(7) .. (e.dir and "/" or "") .. (e.mode and ("@" .. e.mode) or ""))
+        end
+    end
+    table.sort(out)
+    return table.concat(out, " ")
+end
+
+local ELF = "\127ELF"
+local _, calls, fs
+
+-- Aliases such as .tgz are renamed to the suffix mise's archiver knows.
+calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool-linux-amd64.tgz", "/inst", {}, "tool")
 end)
 assert_eq(calls[1], "move /dl/tool-linux-amd64.tgz -> /dl/mise-ghe-asset.tar.gz", "tgz renamed for archiver")
-assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst strip=1", "tgz extracted")
-
+assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst/.mise-ghe-extract", "extracted into staging")
 calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/TOOL.TAR.GZ", "/inst", {}, "tool")
 end)
-assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst strip=1", "upper-case suffix normalized")
-
+assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst/.mise-ghe-extract", "upper-case suffix normalized")
 calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool.tar.gz", "/inst", {}, "tool")
 end)
 assert_eq(calls[1], "move /dl/tool.tar.gz -> /dl/mise-ghe-asset.tar.gz", "tar.gz uses a fixed local name")
+
+-- One top-level directory and nothing else: it is removed (ripgrep, gh).
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/rg.tar.gz", "/inst", {}, "ripgrep")
+end, {
+    ["rg-14/rg"] = { mode = "755", head = ELF },
+    ["rg-14/doc/rg.1"] = { mode = "644" },
+    ["rg-14/README.md"] = { mode = "644" },
+})
+assert_eq(inst_tree(fs), "README.md@644 doc/ doc/rg.1@644 rg@755", "single top-level directory stripped")
+assert_eq(fs["/inst/.mise-ghe-extract"], nil, "staging directory removed")
+
+-- Files at the root (goreleaser default, fzf): installed as they are.
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/fzf.tar.gz", "/inst", {}, "fzf")
+end, { ["fzf"] = { mode = "755", head = ELF } })
+assert_eq(inst_tree(fs), "fzf@755", "root file kept")
+
+-- Several top-level entries: nothing is flattened (completions/ stays a directory).
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/goreleaser.tar.gz", "/inst", {}, "goreleaser")
+end, {
+    ["goreleaser"] = { mode = "755", head = ELF },
+    ["README.md"] = { mode = "644" },
+    ["completions/goreleaser.bash"] = { mode = "644" },
+    ["manpages/goreleaser.1.gz"] = { mode = "644" },
+})
+assert_eq(
+    inst_tree(fs),
+    "README.md@644 completions/ completions/goreleaser.bash@644 goreleaser@755 manpages/ manpages/goreleaser.1.gz@644",
+    "several top-level entries kept as they are"
+)
+
+-- A single top-level directory named like a file inside it.
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/tool.tar.gz", "/inst", {}, "tool")
+end, { ["tool/tool"] = { mode = "755", head = ELF } })
+assert_eq(inst_tree(fs), "tool@755", "top directory and its file share a name")
+
+-- strip_components overrides the detection.
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/tool.tar.gz", "/inst", { strip_components = "0" }, "tool")
+end, { ["tool-1.0/tool"] = { mode = "755", head = ELF } })
+assert_eq(inst_tree(fs), "tool-1.0/ tool-1.0/tool@755", "strip_components = 0 keeps the directory")
+calls = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/tool.tar.gz", "/inst", { strip_components = "1" }, "tool")
+end, { ["tool-1.0/tool"] = { mode = "755", head = ELF } })
+assert_eq(calls[2], "decompress /dl/mise-ghe-asset.tar.gz -> /inst strip=1", "strip_components = 1 uses the archiver")
+assert_err(function()
+    with_install_stubs("linux", function()
+        ghe.install_asset("/dl/tool.tar.gz", "/inst", { strip_components = "2" }, "tool")
+    end)
+end, "strip_components must be 0 or 1", "strip_components validated")
+
+-- Programs that lost their execute bit (zip from Windows) get it back; data files do not.
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/tool.zip", "/inst", {}, "tool")
+end, {
+    ["tool"] = { mode = "644", head = ELF },
+    ["tool.sh"] = { mode = "644", head = "#!/b" },
+    ["bin/helper"] = { mode = "644", head = "\207\250\237\254" },
+    ["lib.jar"] = { mode = "644", head = "PK\3\4" },
+    ["Main.class"] = { mode = "644", head = "\202\254\186\190" },
+})
+assert_eq(
+    inst_tree(fs),
+    "Main.class@644 bin/ bin/helper@755 lib.jar@644 tool.sh@755 tool@755",
+    "execute bit restored for programs only"
+)
+calls = with_install_stubs("windows", function()
+    ghe.install_asset("/dl/tool.zip", "/inst", {}, "tool")
+end, { ["tool.exe"] = { head = "MZ" } })
+for _, c in ipairs(calls) do
+    assert_eq(c:find("chmod", 1, true), nil, "no chmod on windows")
+end
+
+-- A Windows-only archive on Linux is installed with a warning.
+do
+    local saved_log = package.loaded.log
+    local warned = {}
+    package.loaded.log = {
+        warn = function(msg)
+            table.insert(warned, msg)
+        end,
+    }
+    with_install_stubs("linux", function()
+        ghe.install_asset("/dl/mise-ghe-asset.zip", "/inst", {}, "deploy-cli", "deploy.zip")
+    end, { ["deploy.exe"] = { mode = "555", head = "MZ" }, ["app/deploy.jar"] = { mode = "644" } })
+    package.loaded.log = saved_log
+    assert_eq(#warned, 1, "windows-only archive warns")
+    assert(warned[1]:find("deploy.zip contains only Windows programs (deploy.exe)", 1, true), warned[1])
+end
+
+-- rename_exe renames the main executable of an archive, like mise's github backend.
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/oxc.tar.gz", "/inst", { rename_exe = "oxlint" }, "oxc")
+end, { ["oxlint-x86_64-unknown-linux-gnu"] = { mode = "755", head = ELF }, ["LICENSE"] = { mode = "644" } })
+assert_eq(inst_tree(fs), "LICENSE@644 oxlint@755", "rename_exe renames the only executable")
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/t.tar.gz", "/inst", { rename_exe = "t" }, "tool")
+end, {
+    ["helper"] = { mode = "755", head = ELF },
+    ["tool-linux"] = { mode = "755", head = ELF },
+    ["bin/tool"] = { mode = "755", head = ELF },
+})
+assert_eq(inst_tree(fs), "bin/ bin/t@755 helper@755 tool-linux@755", "exact repo name preferred")
+_, fs = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/t.tar.gz", "/inst", { rename_exe = "t" }, "tool")
+end, { ["helper"] = { mode = "755", head = ELF }, ["my-tool-cli"] = { mode = "755", head = ELF } })
+assert_eq(inst_tree(fs), "helper@755 t@755", "name containing the repo preferred over the first")
+_, fs = with_install_stubs("windows", function()
+    ghe.install_asset("/dl/t.zip", "/inst", { rename_exe = "jq" }, "jq")
+end, { ["jq-windows-amd64.exe"] = { head = "MZ" } })
+assert_eq(inst_tree(fs), "jq.exe", "windows keeps the executable extension")
+assert_err(function()
+    with_install_stubs("linux", function()
+        ghe.install_asset("/dl/t.tar.gz", "/inst", { rename_exe = "x" }, "tool")
+    end, { ["README"] = { mode = "644" } })
+end, "contains no executable", "rename_exe without an executable")
+assert_err(function()
+    with_install_stubs("linux", function()
+        ghe.install_asset("/dl/t.tar.gz", "/inst", { rename_exe = "b" }, "a")
+    end, { ["a"] = { mode = "755", head = ELF }, ["b"] = { mode = "644" } })
+end, "b already exists", "rename_exe does not overwrite")
 
 assert_err(function()
     with_install_stubs("linux", function()
@@ -719,6 +1189,10 @@ calls = with_install_stubs("linux", function()
     ghe.install_asset("/dl/tool-linux-amd64", "/inst", {}, "tool")
 end)
 assert_eq(calls[1], "move /dl/tool-linux-amd64 -> /inst/tool", "raw binary moved")
+calls = with_install_stubs("linux", function()
+    ghe.install_asset("/dl/tool-linux-amd64", "/inst", { rename_exe = "t" }, "tool")
+end)
+assert_eq(calls[1], "move /dl/tool-linux-amd64 -> /inst/t", "rename_exe names a single file like bin")
 
 assert_err(function()
     with_install_stubs("windows", function()
@@ -845,9 +1319,81 @@ do
     package.loaded.json = saved_json
 end
 
+-- A 404 listing releases explains whether the owner exists and suggests
+-- repositories with the same name (a repository looked up under the wrong owner).
+do
+    local saved_http, saved_json = package.loaded.http, package.loaded.json
+    local api = "https://ghe.example/api/v3"
+    local bodies = {
+        [api .. "/users/data-team"] = { login = "data-team" },
+        [api .. "/search/repositories?q=deploy-cli+in:name&per_page=20"] = {
+            items = {
+                { name = "deploy-cli", full_name = "platform-team/deploy-cli" },
+                { name = "deploy-cli-extras", full_name = "other/deploy-cli-extras" },
+            },
+        },
+    }
+    local requested = {}
+    package.loaded.json = {
+        decode = function(body)
+            return bodies[body]
+        end,
+    }
+    package.loaded.http = {
+        get = function(req)
+            table.insert(requested, req.url)
+            if bodies[req.url] then
+                return { status_code = 200, body = req.url, headers = {} }
+            end
+            return { status_code = 404, body = "", headers = {} }
+        end,
+    }
+    local _, ok, err
+    ok, err = pcall(ghe.list_releases, api, "data-team", "deploy-cli", "tok")
+    assert_eq(ok, false, "missing repository fails")
+    assert(err:find("Repository data-team/deploy-cli not found", 1, true), err)
+    assert(err:find("'data-team' exists on ghe.example, but it has no repository named 'deploy-cli'", 1, true), err)
+    assert(err:find("Did you mean platform-team/deploy-cli?", 1, true), err)
+    assert(not err:find("deploy-cli-extras", 1, true), "only exact name matches are suggested")
+    assert(err:find("gh auth status --hostname ghe.example", 1, true), "token hint kept: " .. err)
+
+    _, err = pcall(ghe.list_releases, api, "nobody", "deploy-cli", nil)
+    assert(err:find("No user or organization named 'nobody' exists on ghe.example.", 1, true), err)
+
+    -- No suggestion when search finds nothing; the search failing is not fatal.
+    bodies[api .. "/search/repositories?q=deploy-cli+in:name&per_page=20"] = nil
+    _, err = pcall(ghe.list_releases, api, "data-team", "deploy-cli", "tok")
+    assert(not err:find("Did you mean", 1, true), err)
+
+    -- An api_url without /api/v3 makes every request 404: keep the API path hint only.
+    requested = {}
+    _, err = pcall(ghe.list_releases, "https://ghe.example", "data-team", "deploy-cli", "tok")
+    assert(err:find("did you mean https://ghe.example/api/v3?", 1, true), err)
+    assert_eq(#requested, 1, "no owner lookup when api_url is not the API root")
+
+    package.loaded.http, package.loaded.json = saved_http, saved_json
+end
+
+do
+    local saved_http, saved_file = package.loaded.http, package.loaded.file
+    package.loaded.http = {
+        download_file = function()
+            error("a refused download must not be fetched")
+        end,
+    }
+    package.loaded.file = {}
+    local ok, err = pcall(ghe.download_asset, {
+        name = "t.tar.gz",
+        url = "https://objects.example:8443/t.tar.gz",
+    }, "/dl/t.tar.gz", nil, "https://ghe.example/api/v3")
+    assert_eq(ok, false, "foreign download host refused")
+    assert(err:find("Download URL host objects.example:8443 does not match the api_url host ghe.example", 1, true), err)
+    package.loaded.http, package.loaded.file = saved_http, saved_file
+end
+
 local asset = ghe.pick_asset(releases[1].assets, {})
 assert_eq(asset.name, "tool-linux-amd64.tar.gz", "pick linux")
-asset = ghe.pick_asset(releases[1].assets, { asset_pattern = "windows" })
+asset = ghe.pick_asset(releases[1].assets, { asset_pattern = "*windows*" })
 assert_eq(asset.name, "tool-windows-amd64.zip", "pattern")
 assert_err(function()
     ghe.pick_asset(releases[1].assets, { matching = "nope" })
@@ -891,7 +1437,7 @@ end)
 assert_eq(calls[1], "move /dl/jq-windows-amd64.exe -> /inst/jq.exe", "windows raw .exe keeps its extension")
 assert_eq(#calls, 1, "no chmod on windows")
 
-if not os.getenv("MISE_GHE_API_URL") and not os.getenv("GHE_API_URL") then
+if not os.getenv("MISE_GHE_API_URL") then
     assert_err(function()
         ghe.api_url({})
     end, "MISE_GHE_API_URL", "missing api_url")
@@ -1048,6 +1594,21 @@ do
     RUNTIME.osType = "windows"
     assert_eq(ghe.sha256_file("C:\\d\\t.zip"), HEX_A, "certutil output")
     RUNTIME.osType = saved.runtime
+
+    -- mise 2026.12.0+ provides the checksum module; it replaces the shell tools.
+    package.loaded.checksum = {
+        digest = function(path, algorithm)
+            assert_eq(algorithm, "sha256", "checksum module algorithm")
+            return path == "/tmp/dl/t.tar.gz" and HEX_A:upper() or error("unexpected path")
+        end,
+    }
+    package.loaded.cmd = {
+        exec = function()
+            error("no shell tool when the checksum module exists")
+        end,
+    }
+    assert_eq(ghe.sha256_file("/tmp/dl/t.tar.gz"), HEX_A, "checksum module digest, lowercased")
+    package.loaded.checksum = nil
 
     -- expected_sha256 and verify_asset with mocked downloads
     local files = {}

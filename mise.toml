@@ -1,0 +1,38 @@
+[tools]
+"conda:luajit" = "2.1"
+stylua = "2"
+"github:lunarmodules/luacheck" = { version = "1.2.0", os = ["linux"] }
+jactionlint = "2.7.2"
+shellcheck = "0.12"
+
+[tasks.test]
+description = "Offline unit tests"
+run = "${LUA:-luajit} test/ghe_check.lua"
+
+[tasks.lint]
+description = "luacheck"
+run = "luacheck ."
+
+[tasks."lint:actions"]
+description = "jactionlint: GitHub Actions workflows and dependabot.yml"
+run = "jactionlint"
+
+[tasks."lint:shell"]
+description = "shellcheck the smoke test"
+run = "shellcheck test/smoke.sh"
+
+[tasks.fmt]
+description = "Format Lua sources with stylua"
+run = "stylua ."
+
+[tasks."fmt:check"]
+description = "Check formatting without changing files"
+run = "stylua --check ."
+
+[tasks.check]
+description = "Everything CI runs before the smoke tests"
+depends = ["test", "lint", "lint:actions", "lint:shell", "fmt:check"]
+
+[tasks.smoke]
+description = "End-to-end installs from public github.com in an isolated mise"
+run = "test/smoke.sh 'ghe:BurntSushi/ripgrep@14.1.1=rg' 'ghe:jqlang/jq@jq-1.7.1=jq' 'ghe:junegunn/fzf@0.56.3=fzf'"
