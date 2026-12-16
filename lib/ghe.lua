@@ -151,6 +151,11 @@ local function log_debug(msg)
     log_at("debug", msg)
 end
 
+-- Report a non-fatal problem through mise's log when it is available.
+local function log_warn(msg)
+    log_at("warn", msg)
+end
+
 -- Trim optional configuration values before they are validated or compared.
 local function trim(s)
     if type(s) ~= "string" then
@@ -323,23 +328,48 @@ local function is_windows()
     return (RUNTIME.osType or ""):lower() == "windows"
 end
 
---- Resolve and validate the GHE API root.
--- A tool option overrides MISE_GHE_API_URL, which overrides GHE_API_URL.
+--- Return the name this copy of the plugin was installed under ("ghe" when
+-- unknown). The same plugin can be installed under several names, one per
+-- GitHub instance (e.g. ghe and ghec), and mise keeps each copy in
+-- <MISE_DATA_DIR>/plugins/<name>.
+function M.instance_name()
+    local path = plugin_dir_path()
+    return nonempty(path and path:match("([^/\\]+)[/\\]*$")) or "ghe"
+end
+
+--- Return the name of this instance's environment variable for `suffix`:
+-- MISE_GHE_API_URL for the plugin installed as ghe, MISE_GHEC_API_URL for
+-- ghec. Characters other than letters and digits become "_".
+function M.env_name(suffix)
+    local prefix = M.instance_name():upper():gsub("[^%w]", "_")
+    return "MISE_" .. prefix .. "_" .. suffix
+end
+
+-- Read this instance's environment variable for `suffix`.
+local function instance_env(suffix)
+    return nonempty(os.getenv(M.env_name(suffix)))
+end
+
+--- Resolve and validate the GHE API root: the tool option api_url, else
+-- this instance's MISE_<NAME>_API_URL.
 function M.api_url(options)
-    local url = option_string(options, "api_url") or env_first({ "MISE_GHE_API_URL", "GHE_API_URL" })
+    local var = M.env_name("API_URL")
+    local url = option_string(options, "api_url") or instance_env("API_URL")
     if url then
         url = url:gsub("/+$", "")
     end
     if not url or url == "" then
         error(
-            "GitHub Enterprise API URL is not set. Set tool option api_url, or environment variable"
-                .. " MISE_GHE_API_URL (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
+            "GitHub Enterprise API URL is not set. Set tool option api_url, or environment variable "
+                .. var
+                .. ". Example: https://github.mycompany.com/api/v3"
         )
     end
     if not is_https(url) then
         error(
-            "GitHub Enterprise API URL must be HTTPS. Set tool option api_url, or MISE_GHE_API_URL"
-                .. " (or GHE_API_URL). Example: https://github.mycompany.com/api/v3"
+            "GitHub Enterprise API URL must be HTTPS. Set tool option api_url, or "
+                .. var
+                .. ". Example: https://github.mycompany.com/api/v3"
         )
     end
     -- is_https accepts any letter case. Match the scheme the same way, or
@@ -493,7 +523,6 @@ function M.token_from_gh(api_url)
     return nil
 end
 
-local GHE_TOKEN_VARS = { "MISE_GITHUB_ENTERPRISE_TOKEN", "MISE_GHE_TOKEN" }
 local GENERIC_TOKEN_VARS = { "MISE_GITHUB_TOKEN", "GITHUB_TOKEN", "GITHUB_API_TOKEN" }
 
 -- Add a URL's or bare hostname's accepted hosts (see gh_hosts_for_api_url) to a set.
@@ -517,25 +546,26 @@ local function add_hosts_from_list(set, name)
     end
 end
 
---- Hosts that GHE token variables may be sent to: the host of the
--- environment's MISE_GHE_API_URL/GHE_API_URL plus MISE_GHE_TOKEN_HOSTS.
+--- Hosts that this instance's MISE_<NAME>_TOKEN may be sent to: the host of
+-- MISE_<NAME>_API_URL plus MISE_<NAME>_TOKEN_HOSTS. Another instance's
+-- variables never count, so a token for one GitHub host is not sent to the
+-- host of another instance.
 function M.ghe_token_hosts()
     local set = {}
-    add_hosts(set, os.getenv("MISE_GHE_API_URL"))
-    add_hosts(set, os.getenv("GHE_API_URL"))
-    add_hosts_from_list(set, "MISE_GHE_TOKEN_HOSTS")
+    add_hosts(set, instance_env("API_URL"))
+    add_hosts_from_list(set, M.env_name("TOKEN_HOSTS"))
     return set
 end
 
 --- Hosts that generic GitHub token variables (GITHUB_TOKEN, ...) may be sent
 -- to: github.com, the GitHub Actions server the token was issued by
 -- (GITHUB_SERVER_URL/GITHUB_API_URL, which is the GHES host on GHES runners),
--- and, when MISE_GHE_ALLOW_GITHUB_TOKEN=1, the GHE token hosts.
+-- and, when MISE_<NAME>_ALLOW_GITHUB_TOKEN=1, this instance's token hosts.
 function M.generic_token_hosts()
     local set = { ["github.com"] = true, ["api.github.com"] = true }
     add_hosts(set, os.getenv("GITHUB_SERVER_URL"))
     add_hosts(set, os.getenv("GITHUB_API_URL"))
-    if nonempty(os.getenv("MISE_GHE_ALLOW_GITHUB_TOKEN")) == "1" then
+    if instance_env("ALLOW_GITHUB_TOKEN") == "1" then
         for host in pairs(M.ghe_token_hosts()) do
             set[host] = true
         end
@@ -543,23 +573,23 @@ function M.generic_token_hosts()
     return set
 end
 
--- Tell the user why a configured token variable was not used for this host.
-local function warn_token_withheld(names, host, hint)
+-- Explain why a configured token variable was not used for this host, or
+-- return nil when none of the variables is set. Never includes the value.
+local function withheld_message(names, host, hint)
     for _, name in ipairs(names) do
         if nonempty(os.getenv(name)) then
-            local ok, log = pcall(require, "log")
-            if ok and type(log) == "table" and log.warn then
-                log.warn(name .. " is set but not sent to " .. tostring(host) .. ": " .. hint)
-            end
-            return
+            return name .. " is set but not sent to " .. tostring(host) .. ": " .. hint
         end
     end
+    return nil
 end
 
 --- Resolve credentials in the documented precedence order.
 -- Environment tokens are bound to hosts: a GHE token is only sent to the
 -- configured GHE host(s) and a generic GitHub token only to github.com or an
 -- explicitly allowed host. gh returns host-scoped tokens on its own.
+-- Withheld variables are reported only when no source supplied a token, so a
+-- working gh login does not print warnings about unrelated variables.
 function M.token(options, api_url)
     local explicit = option_string(options, "token")
     if explicit then
@@ -567,17 +597,26 @@ function M.token(options, api_url)
         return explicit
     end
     local host = M.host_from_api_url(api_url)
+    local withheld = {}
+    local token_var = M.env_name("TOKEN")
     if host and M.ghe_token_hosts()[host] then
-        local token = env_first(GHE_TOKEN_VARS)
+        local token = instance_env("TOKEN")
         if token then
-            log_debug("Using a token from MISE_GITHUB_ENTERPRISE_TOKEN/MISE_GHE_TOKEN for " .. host)
+            log_debug("Using the token from " .. token_var .. " for " .. host)
             return token
         end
     elseif host then
-        warn_token_withheld(
-            GHE_TOKEN_VARS,
-            host,
-            "it is not the MISE_GHE_API_URL host; add it to MISE_GHE_TOKEN_HOSTS to allow it"
+        table.insert(
+            withheld,
+            withheld_message(
+                { token_var },
+                host,
+                "it is not the "
+                    .. M.env_name("API_URL")
+                    .. " host; add it to "
+                    .. M.env_name("TOKEN_HOSTS")
+                    .. " to allow it"
+            )
         )
     end
     local from_gh = M.token_from_gh(api_url)
@@ -587,14 +626,22 @@ function M.token(options, api_url)
     end
     if host and M.generic_token_hosts()[host] then
         local generic = env_first(GENERIC_TOKEN_VARS)
-        log_debug(generic and ("Using a generic GitHub token env var for " .. host) or ("No token found for " .. host))
-        return generic
+        if generic then
+            log_debug("Using a generic GitHub token env var for " .. host)
+            return generic
+        end
     elseif host then
-        warn_token_withheld(
-            GENERIC_TOKEN_VARS,
-            host,
-            "generic GitHub tokens are only sent to github.com unless MISE_GHE_ALLOW_GITHUB_TOKEN=1"
+        table.insert(
+            withheld,
+            withheld_message(
+                GENERIC_TOKEN_VARS,
+                host,
+                "generic GitHub tokens are only sent to github.com unless " .. M.env_name("ALLOW_GITHUB_TOKEN") .. "=1"
+            )
         )
+    end
+    for _, msg in ipairs(withheld) do
+        log_warn(msg)
     end
     log_debug("No token found for " .. tostring(host))
     return nil
@@ -645,6 +692,44 @@ local function header(headers, name)
     return value and tostring(value)
 end
 
+-- Where the API URL comes from, for error messages.
+local function api_url_hint()
+    return " Check api_url (tool option api_url, or " .. M.env_name("API_URL") .. ")."
+end
+
+-- Hint for an api_url that is not an API root, judged from a request URL, or
+-- nil when the URL looks like one. github.com and GHE Cloud with data
+-- residency are https://api.<host>; GHES is https://<host>/api/v3.
+local function api_root_hint(url)
+    local api_root = url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/repos/")
+        or url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/users/")
+        or url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/?$")
+    local url_host = M.host_from_api_url(url)
+    if not api_root or not url_host or url_host:sub(1, 4) == "api." then
+        return nil
+    end
+    if url_host == "github.com" or ends_with(url_host, ".ghe.com") then
+        return "api_url should be the API host: did you mean https://api." .. url_host .. "?"
+    end
+    return "api_url has no API path: did you mean " .. api_root .. "/api/v3?"
+end
+
+-- The part of a 404 message that explains authentication.
+local function not_found_token_hint(url, sent_token)
+    local hosts = M.gh_hosts_for_api_url(url)
+    local host = hosts[#hosts]
+    if sent_token then
+        local gh_status = host and ("gh auth status --hostname " .. host) or "gh auth status"
+        return "If the repository is private, make sure your token can read it (" .. gh_status .. ")."
+    end
+    local gh_login = host and ("gh auth login --hostname " .. host) or "gh auth login"
+    return "No token was sent: if the repository is private, authenticate with gh ("
+        .. gh_login
+        .. ") or set "
+        .. M.env_name("TOKEN")
+        .. "."
+end
+
 --- Build the error message for a non-2xx GitHub API response.
 -- Distinguishes rate limiting, failed authentication, missing permissions
 -- and "not found" (which GitHub also returns for private repositories the
@@ -654,7 +739,6 @@ function M.http_error_message(url, status, headers, body, sent_token)
     local host = hosts[#hosts]
     local gh_login = host and ("gh auth login --hostname " .. host) or "gh auth login"
     local gh_status = host and ("gh auth status --hostname " .. host) or "gh auth status"
-    local api_hint = " Check api_url (tool option api_url, MISE_GHE_API_URL, or GHE_API_URL)."
     local remaining = header(headers, "x-ratelimit-remaining")
     if status == 429 or (status == 403 and remaining == "0") then
         local msg = "GitHub API rate limit exceeded (" .. tostring(status) .. ")"
@@ -672,8 +756,14 @@ function M.http_error_message(url, status, headers, body, sent_token)
             .. tostring(M.host_from_api_url(url))
             .. ". The token is missing, invalid or expired. Authenticate with gh ("
             .. gh_login
-            .. "), or set MISE_GITHUB_ENTERPRISE_TOKEN or MISE_GHE_TOKEN (Contents: read)."
-            .. " Environment tokens are only sent to the MISE_GHE_API_URL host or hosts in MISE_GHE_TOKEN_HOSTS"
+            .. "), or set "
+            .. M.env_name("TOKEN")
+            .. " (Contents: read). "
+            .. M.env_name("TOKEN")
+            .. " is only sent to the "
+            .. M.env_name("API_URL")
+            .. " host or hosts in "
+            .. M.env_name("TOKEN_HOSTS")
             .. " (see the README)."
     end
     if status == 403 then
@@ -686,30 +776,15 @@ function M.http_error_message(url, status, headers, body, sent_token)
             .. truncate(body, 200)
     end
     if status == 404 then
-        local msg = "GitHub API returned 404 for " .. url .. ". Check the org/repo name."
-        if sent_token then
-            msg = msg .. " If the repository is private, make sure your token can read it (" .. gh_status .. ")."
-        else
-            msg = msg
-                .. " No token was sent: if the repository is private, authenticate with gh ("
-                .. gh_login
-                .. ") or set MISE_GHE_TOKEN."
+        local msg = "GitHub API returned 404 for "
+            .. url
+            .. ". Check the org/repo name. "
+            .. not_found_token_hint(url, sent_token)
+        local hint = api_root_hint(url)
+        if hint then
+            return msg .. " " .. hint
         end
-        local api_root = url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/repos/")
-            or url:match("^([Hh][Tt][Tt][Pp][Ss]?://[^/]+)/?$")
-        local url_host = M.host_from_api_url(url)
-        if api_root and url_host and url_host:sub(1, 4) ~= "api." then
-            -- github.com and GHE Cloud with data residency are https://api.<host>,
-            -- not <host>/api/v3. https://github.com/api/v3 is a 404.
-            if url_host == "github.com" or ends_with(url_host, ".ghe.com") then
-                msg = msg .. " api_url should be the API host: did you mean https://api." .. url_host .. "?"
-            else
-                msg = msg .. " api_url has no API path: did you mean " .. api_root .. "/api/v3?"
-            end
-        else
-            msg = msg .. api_hint
-        end
-        return msg
+        return msg .. api_url_hint()
     end
     return "GitHub API returned " .. tostring(status) .. " for " .. url .. ": " .. truncate(body, 500)
 end
@@ -738,11 +813,6 @@ function M.get_json(url, token)
     return data
 end
 
--- Report a non-fatal problem through mise's log when it is available.
-local function log_warn(msg)
-    log_at("warn", msg)
-end
-
 --- Fetch a JSON API resource that may not exist: nil on 404, data otherwise.
 -- Other errors are raised with the same messages as get_json.
 function M.try_get_json(url, token)
@@ -765,6 +835,71 @@ end
 -- Maximum number of release pages (100 releases each) that are listed.
 local MAX_RELEASE_PAGES = 10
 
+-- Repositories named `repo` that the caller can see, as owner/repo strings,
+-- from the search API. Best effort: any failure gives an empty list.
+local function find_repos_named(api_url, repo, token)
+    local url = string.format("%s/search/repositories?q=%s+in:name&per_page=20", api_url, path_escape(repo))
+    local ok, data = pcall(M.try_get_json, url, token)
+    local found = {}
+    if not ok or type(data) ~= "table" or type(data.items) ~= "table" then
+        return found
+    end
+    for _, item in ipairs(data.items) do
+        if type(item) == "table" and type(item.name) == "string" and item.name:lower() == repo:lower() then
+            table.insert(found, tostring(item.full_name))
+        end
+    end
+    return found
+end
+
+--- Explain a 404 for a repository's releases. GitHub answers 404 both for a
+-- missing repository and for a private one the token cannot see, so this
+-- checks whether the owner exists and searches for repositories with the
+-- same name to suggest the right owner.
+function M.repo_not_found_message(api_url, owner, repo, url, token)
+    local generic = M.http_error_message(url, 404, {}, "", token ~= nil)
+    if api_root_hint(url) then
+        -- Every request fails when api_url is not the API root; asking more
+        -- questions would only produce misleading answers.
+        return generic
+    end
+    local host = tostring(M.host_from_api_url(api_url))
+    local ok, user = pcall(M.try_get_json, api_url .. "/users/" .. path_escape(owner), token)
+    local msg
+    if ok and user == nil then
+        msg = "No user or organization named '" .. owner .. "' exists on " .. host .. "."
+    elseif ok then
+        msg = "'"
+            .. owner
+            .. "' exists on "
+            .. host
+            .. ", but it has no repository named '"
+            .. repo
+            .. "' that you can see. "
+            .. not_found_token_hint(url, token ~= nil)
+    else
+        return generic
+    end
+    local suggestions = {}
+    for _, full_name in ipairs(find_repos_named(api_url, repo, token)) do
+        if full_name:lower() ~= (owner .. "/" .. repo):lower() then
+            table.insert(suggestions, full_name)
+        end
+    end
+    if #suggestions > 0 then
+        msg = msg .. " Did you mean " .. list_for_error(suggestions, 5) .. "?"
+    end
+    return "Repository "
+        .. owner
+        .. "/"
+        .. repo
+        .. " not found: "
+        .. msg
+        .. " (GitHub API returned 404 for "
+        .. url
+        .. ")"
+end
+
 --- Fetch all published releases for a repository, up to MAX_RELEASE_PAGES
 -- API pages (drafts are included and filtered by the callers). The API's
 -- newest-first order is preserved.
@@ -775,7 +910,10 @@ function M.list_releases(api_url, owner, repo, token)
     local repo_esc = path_escape(repo)
     while page <= MAX_RELEASE_PAGES do
         local url = string.format("%s/repos/%s/%s/releases?per_page=100&page=%d", api_url, owner_esc, repo_esc, page)
-        local data = M.get_json(url, token)
+        local data = M.try_get_json(url, token)
+        if data == nil then
+            error(M.repo_not_found_message(api_url, owner, repo, url, token))
+        end
         if type(data) ~= "table" then
             error("Unexpected JSON listing releases for " .. owner .. "/" .. repo)
         end
@@ -973,29 +1111,136 @@ local function score_asset(name, os_type, arch_group)
     return score, acceptable, unlabelled
 end
 
---- Select the best release asset for the current platform.
--- Checksum/signature sidecars and OS packages are never selected. Without an
--- asset_pattern/matching option, assets labelled for another OS or
--- architecture are rejected. One asset with neither label is selected when
--- it is the only unlabelled candidate; several are ambiguous. An explicit
--- pattern permits other platforms.
-function M.pick_asset(assets, options)
-    options = options or {}
+-- mise's names for the platform, as {{ os() }} and {{ arch() }} return them.
+local TEMPLATE_OS = { linux = "linux", darwin = "macos", windows = "windows" }
+local TEMPLATE_ARCH = { amd64 = "x64", arm64 = "arm64" }
+
+--- Expand the templates mise's github backend accepts in asset_pattern:
+-- {{ version }}, {{ os() }} and {{ arch() }}. os and arch take keyword
+-- arguments that rename a value, e.g. {{ os(macos="darwin") }} or
+-- {{ arch(x64="x86_64", arm64="aarch64") }}.
+function M.expand_template(text, version)
     local os_type, arch_group = platform()
-    local pattern = option_string(options, "asset_pattern") or option_string(options, "matching")
-    if pattern ~= nil then
-        pattern = pattern:lower()
+    return (
+        text:gsub("{{%s*(.-)%s*}}", function(expr)
+            if expr == "version" then
+                if type(version) ~= "string" or version == "" then
+                    error("{{ version }} is not known here")
+                end
+                return version
+            end
+            local fn, args = expr:match("^(%a+)%s*%((.*)%)$")
+            local value
+            if fn == "os" then
+                value = TEMPLATE_OS[os_type] or os_type
+            elseif fn == "arch" then
+                value = TEMPLATE_ARCH[arch_group] or arch_group
+            else
+                error("Unsupported template {{ " .. expr .. " }}: use {{ version }}, {{ os() }} or {{ arch() }}")
+            end
+            for key, _, renamed in args:gmatch("([%w_]+)%s*=%s*([\"'])(.-)%2") do
+                if key == value then
+                    value = renamed
+                end
+            end
+            return value
+        end)
+    )
+end
+
+--- Convert a glob (* matches any run of characters, ? one character) into an
+-- anchored Lua pattern that matches the whole string.
+function M.glob_pattern(glob)
+    local parts = { "^" }
+    for i = 1, #glob do
+        local c = glob:sub(i, i)
+        if c == "*" then
+            table.insert(parts, ".*")
+        elseif c == "?" then
+            table.insert(parts, ".")
+        elseif c:find("[%^%$%(%)%%%.%[%]%+%-]") then
+            table.insert(parts, "%" .. c)
+        else
+            table.insert(parts, c)
+        end
     end
+    table.insert(parts, "$")
+    return table.concat(parts)
+end
+
+-- Error for a release without a usable asset, listing what it has.
+local function no_asset_error(names, skipped_package, filter)
+    local msg = "No matching release asset for this platform ("
+        .. tostring(RUNTIME.osType)
+        .. "/"
+        .. tostring(RUNTIME.archType)
+        .. ")"
+    if filter then
+        msg = msg .. " with " .. filter
+    end
+    msg = msg .. ". Available assets: " .. list_for_error(names)
+    if skipped_package then
+        msg = msg .. ". OS packages (.deb, .rpm, .msi, .pkg, ...) cannot be installed by this plugin"
+    end
+    error(msg)
+end
+
+--- Select the release asset to install, as mise's github backend does.
+-- asset_pattern is a glob for the whole asset name ({{ version }}, {{ os() }}
+-- and {{ arch() }} are expanded). It replaces platform detection, and the
+-- shortest matching name wins. Otherwise the asset is chosen for the current
+-- platform, among the assets whose names contain `matching` when it is set.
+-- Checksum/signature sidecars and OS packages are never selected, and assets
+-- labelled for another OS or architecture are rejected. One asset with
+-- neither label is selected when it is the only unlabelled candidate.
+function M.pick_asset(assets, options, version)
+    options = options or {}
     local names = {}
+    for _, asset in ipairs(assets or {}) do
+        if type(asset.name) == "string" and asset.name ~= "" then
+            table.insert(names, asset.name)
+        end
+    end
+    local glob = option_string(options, "asset_pattern")
+    if glob then
+        glob = M.expand_template(glob, version)
+        local lua_pattern = M.glob_pattern(glob)
+        local best, skipped_package = nil, false
+        for _, asset in ipairs(assets or {}) do
+            local name = asset.name
+            if type(name) == "string" and name:match(lua_pattern) then
+                if is_package(name) then
+                    skipped_package = true
+                elseif not is_sidecar(name) and (best == nil or #name < #best.name) then
+                    best = asset
+                end
+            end
+        end
+        if not best then
+            local filter = "asset_pattern = " .. glob
+            if not glob:find("[%*%?]") then
+                -- 1.x matched asset_pattern as a substring.
+                filter = filter
+                    .. " (asset_pattern must match the whole name: add * wildcards, or use matching for a substring)"
+            end
+            no_asset_error(names, skipped_package, filter)
+        end
+        log_debug("Selected asset " .. best.name .. " (asset_pattern " .. glob .. ")")
+        return best
+    end
+    local os_type, arch_group = platform()
+    local filter = option_string(options, "matching")
+    if filter ~= nil then
+        filter = filter:lower()
+    end
     local skipped_package = false
     local candidates = {}
     local unlabelled_count = 0
     for _, asset in ipairs(assets or {}) do
         local name = asset.name
         if type(name) == "string" and name ~= "" then
-            table.insert(names, name)
             local lower = name:lower()
-            if pattern == nil or contains(lower, pattern) then
+            if filter == nil or contains(lower, filter) then
                 if is_package(lower) then
                     skipped_package = true
                 elseif not is_sidecar(lower) then
@@ -1016,22 +1261,13 @@ function M.pick_asset(assets, options)
     local best, best_score = nil, nil
     for _, item in ipairs(candidates) do
         local fallback = item.unlabelled and unlabelled_count == 1
-        if (pattern ~= nil or item.acceptable or fallback) and (best_score == nil or item.score > best_score) then
+        if (item.acceptable or fallback) and (best_score == nil or item.score > best_score) then
             best = item.asset
             best_score = item.score
         end
     end
     if not best then
-        local msg = "No matching release asset for this platform ("
-            .. tostring(RUNTIME.osType)
-            .. "/"
-            .. tostring(RUNTIME.archType)
-            .. "). Available assets: "
-            .. list_for_error(names)
-        if skipped_package then
-            msg = msg .. ". OS packages (.deb, .rpm, .msi, .pkg, ...) cannot be installed by this plugin"
-        end
-        error(msg)
+        no_asset_error(names, skipped_package, filter and ("matching = " .. filter))
     end
     log_debug("Selected asset " .. best.name .. " (score " .. tostring(best_score) .. ")")
     return best
@@ -1178,7 +1414,17 @@ function M.download_asset(asset, dest, token, api_url)
         error("Download URL must be HTTPS")
     end
     if not M.same_http_host(url, api_url) then
-        error("Download URL host does not match api_url")
+        local function authority(u)
+            local host, port = host_and_port(u)
+            return tostring(host) .. (port and (":" .. port) or "")
+        end
+        error(
+            "Download URL host "
+                .. authority(url)
+                .. " does not match the api_url host "
+                .. authority(api_url)
+                .. "; downloads are only accepted from the API host and port (see Security in the README)"
+        )
     end
     local headers = M.headers(from_api and token or nil, "application/octet-stream")
     log_debug("Downloading " .. tostring(asset.name) .. " from " .. url)
@@ -1189,12 +1435,12 @@ function M.download_asset(asset, dest, token, api_url)
     end
 end
 
--- Verification modes for downloaded assets (tool option `verify`, env MISE_GHE_VERIFY).
+-- Verification modes for downloaded assets (tool option `verify`, env MISE_<NAME>_VERIFY).
 local VERIFY_MODES = { auto = true, required = true, off = true }
 
 --- Return the download verification mode: "auto" (default), "required" or "off".
 function M.verify_mode(options)
-    local value = option_string(options, "verify") or nonempty(os.getenv("MISE_GHE_VERIFY")) or "auto"
+    local value = option_string(options, "verify") or instance_env("VERIFY") or "auto"
     value = trim(value):lower()
     if not VERIFY_MODES[value] then
         error("Invalid verify mode '" .. value .. "': use auto, required or off")
@@ -1321,9 +1567,18 @@ function M.expected_sha256(asset, assets, dir, token, api_url)
     return nil
 end
 
---- Compute the lowercase hex SHA-256 of a file with the platform's tool:
--- certutil on Windows, sha256sum or shasum elsewhere.
+--- Compute the lowercase hex SHA-256 of a file. Uses mise's checksum module
+-- (mise 2026.12.0 and newer); older mise falls back to certutil on Windows
+-- and sha256sum or shasum elsewhere.
 function M.sha256_file(path)
+    local has_checksum, checksum = pcall(require, "checksum")
+    if has_checksum and type(checksum) == "table" and type(checksum.digest) == "function" then
+        local ok, hex = pcall(checksum.digest, path, "sha256")
+        if not ok then
+            error("Could not compute SHA-256 of " .. path .. ": " .. tostring(hex))
+        end
+        return tostring(hex):lower()
+    end
     local cmd = require("cmd")
     local ok, out
     if is_windows() then
@@ -1406,11 +1661,252 @@ local function decompress_single(format, source, dest)
     end
 end
 
+-- File extensions Windows runs through PATHEXT.
+local WINDOWS_EXEC_SUFFIXES = { ".exe", ".cmd", ".bat", ".ps1", ".com" }
+-- Of those, the ones Linux and macOS cannot run (PowerShell scripts can).
+local WINDOWS_ONLY_SUFFIXES = { ".exe", ".cmd", ".bat", ".com" }
+
+-- Last path component of a file path (either separator).
+local function basename(path)
+    return path:match("([^/\\]+)[/\\]*$") or path
+end
+
+-- Remove a directory left empty by install_asset. file.remove exists from
+-- mise 2026.12.0; older mise uses os.remove (POSIX) or rmdir (Windows). A
+-- leftover empty directory is harmless, so failures are ignored.
+local function remove_empty_dir(path)
+    local file = require("file")
+    if type(file.remove) == "function" and pcall(file.remove, path, { recursive = true }) then
+        return
+    end
+    if is_windows() then
+        pcall(require("cmd").exec, 'rmdir "%MISE_GHE_DIR%"', { env = { MISE_GHE_DIR = path } })
+    else
+        os.remove(path)
+    end
+end
+
+-- Directory name for extraction inside install_path, so every move stays on
+-- one filesystem.
+local EXTRACT_DIR = ".mise-ghe-extract"
+
+--- Extract an archive into install_path.
+-- strip_components (tool option) "1" always removes one leading directory and
+-- "0" never does. By default one directory is removed only when the archive
+-- holds a single top-level directory and nothing else, as mise's own github
+-- backend does; archives with files or several directories at the top level
+-- are installed as they are.
+function M.extract_archive(archive, install_path, options)
+    local file = require("file")
+    local archiver = require("archiver")
+    local strip = option_string(options, "strip_components")
+    if strip ~= nil and strip ~= "0" and strip ~= "1" then
+        error("strip_components must be 0 or 1, got: " .. strip)
+    end
+    if strip == "1" then
+        archiver.decompress(archive, install_path, { strip_components = 1 })
+        return
+    end
+    local staging = file.join_path(install_path, EXTRACT_DIR)
+    archiver.decompress(archive, staging)
+    local entries = file.list(staging)
+    local root = staging
+    if strip == nil and #entries == 1 then
+        local st = file.stat(entries[1])
+        if st and st.is_dir and not st.is_symlink then
+            root = entries[1]
+            log_debug("Removing the archive's top-level directory " .. basename(root))
+        end
+    end
+    for _, entry in ipairs(file.list(root)) do
+        file.move(entry, file.join_path(install_path, basename(entry)))
+    end
+    if root ~= staging then
+        remove_empty_dir(root)
+    end
+    remove_empty_dir(staging)
+end
+
+-- Magic numbers of native executables (ELF, Mach-O thin and fat) and scripts.
+-- Fat Mach-O shares 0xCAFEBABE with Java class files, which are excluded by name.
+local EXEC_MAGIC = { "\127ELF", "\207\250\237\254", "\206\250\237\254", "\254\237\250\207", "\254\237\250\206" }
+local FAT_MACHO_MAGIC = "\202\254\186\190"
+
+-- Report whether a file starts like a program: a native binary or a #! script.
+local function looks_executable(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return false
+    end
+    local head = f:read(4) or ""
+    f:close()
+    if head:sub(1, 2) == "#!" then
+        return true
+    end
+    for _, magic in ipairs(EXEC_MAGIC) do
+        if head == magic then
+            return true
+        end
+    end
+    return head == FAT_MACHO_MAGIC and not ends_with(path:lower(), ".class")
+end
+
+-- Report whether a Unix permission string such as "755" grants any execute bit.
+local function mode_is_executable(mode)
+    if type(mode) ~= "string" then
+        return false
+    end
+    for digit in mode:sub(-3):gmatch("%d") do
+        if tonumber(digit) % 2 == 1 then
+            return true
+        end
+    end
+    return false
+end
+
+-- Regular files directly in install_path and in install_path/bin.
+local function installed_files(install_path)
+    local file = require("file")
+    local list = {}
+    for _, dir in ipairs({ install_path, file.join_path(install_path, "bin") }) do
+        local st = file.stat(dir)
+        if st and st.is_dir then
+            for _, entry in ipairs(file.list(dir)) do
+                local est = file.stat(entry)
+                if est and est.is_file and basename(entry) ~= EXTRACT_DIR then
+                    table.insert(list, { path = entry, mode = est.mode })
+                end
+            end
+        end
+    end
+    return list
+end
+
+--- Return the executables that mise puts on PATH (install_path and its bin/)
+-- after an archive was extracted. On Unix, programs whose execute bit the
+-- archive dropped (zip files made on Windows often have none) get it back,
+-- and Windows programs (.exe, .bat, ...) do not count even when their
+-- execute bit is set.
+function M.archive_executables(install_path)
+    local result = {}
+    for _, f in ipairs(installed_files(install_path)) do
+        local windows_program = any_suffix(f.path:lower(), WINDOWS_ONLY_SUFFIXES)
+        if is_windows() then
+            if any_suffix(f.path:lower(), WINDOWS_EXEC_SUFFIXES) then
+                table.insert(result, f.path)
+            end
+        elseif windows_program then
+            log_debug("Ignoring Windows program " .. basename(f.path))
+        elseif mode_is_executable(f.mode) then
+            table.insert(result, f.path)
+        elseif looks_executable(f.path) then
+            log_debug("Restoring the execute bit of " .. basename(f.path))
+            M.chmod_x(f.path)
+            table.insert(result, f.path)
+        end
+    end
+    return result
+end
+
+-- Warn when an archive installed on Linux or macOS holds only Windows
+-- programs: an asset without an OS in its name can be a Windows build.
+local function warn_if_windows_only(install_path, executables, asset_name)
+    if is_windows() or #executables > 0 then
+        return
+    end
+    local exes = {}
+    for _, f in ipairs(installed_files(install_path)) do
+        if any_suffix(f.path:lower(), WINDOWS_ONLY_SUFFIXES) then
+            table.insert(exes, basename(f.path))
+        end
+    end
+    if #exes > 0 then
+        log_warn(
+            tostring(asset_name)
+                .. " contains only Windows programs ("
+                .. list_for_error(exes, 5)
+                .. "), which do not run on "
+                .. tostring(RUNTIME.osType)
+                .. ". The release may have no build for this platform; set asset_pattern to choose another asset."
+        )
+    end
+end
+
+-- Add the Windows executable extension a name needs to run, unless it has one.
+-- `like` is a file name whose extension is reused (default .exe).
+local function windows_exec_name(name, like)
+    if not is_windows() or any_suffix(name:lower(), WINDOWS_EXEC_SUFFIXES) then
+        return name
+    end
+    local ext = ".exe"
+    if type(like) == "string" then
+        for _, suffix in ipairs(WINDOWS_EXEC_SUFFIXES) do
+            if ends_with(like:lower(), suffix) then
+                ext = suffix
+            end
+        end
+    end
+    return name .. ext
+end
+
+-- Name without a Windows executable extension, lowercased, for comparisons.
+local function exec_stem(path)
+    local name = basename(path):lower()
+    for _, suffix in ipairs(WINDOWS_EXEC_SUFFIXES) do
+        if ends_with(name, suffix) then
+            return name:sub(1, -#suffix - 1)
+        end
+    end
+    return name
+end
+
+--- Choose the executable rename_exe renames, as mise's github backend does:
+-- the one named after the repository, else the first whose name contains the
+-- repository name, else the first one.
+function M.main_executable(executables, repo)
+    local lower_repo = repo:lower()
+    for _, path in ipairs(executables) do
+        if exec_stem(path) == lower_repo then
+            return path
+        end
+    end
+    for _, path in ipairs(executables) do
+        if contains(exec_stem(path), lower_repo) then
+            return path
+        end
+    end
+    return executables[1]
+end
+
+-- Rename the main executable of an extracted archive to rename_exe.
+local function rename_main_executable(executables, new_name, repo)
+    local file = require("file")
+    local safe = M.safe_filename(new_name)
+    if not safe then
+        error("Invalid rename_exe: " .. tostring(new_name))
+    end
+    local target = M.main_executable(executables, repo)
+    if not target then
+        error("rename_exe = " .. safe .. ": the archive contains no executable to rename")
+    end
+    local dest_name = windows_exec_name(safe, basename(target))
+    local dest = file.join_path(parent_dir(target) or ".", dest_name)
+    if dest == target then
+        return
+    end
+    if file.exists(dest) then
+        error("rename_exe = " .. safe .. ": " .. dest_name .. " already exists in the archive")
+    end
+    log_debug("Renaming " .. basename(target) .. " to " .. dest_name)
+    file.move(target, dest)
+end
+
 --- Install a downloaded asset into install_path according to its format.
--- Archives are extracted (stripping one top-level directory); single
--- compressed binaries are decompressed and raw binaries moved, both to the
--- name from bin_name() and marked executable.
-function M.install_asset(path, install_path, options, repo)
+-- Archives are extracted (see extract_archive), programs that lost their
+-- execute bit get it back, and rename_exe renames the main executable.
+-- Single compressed binaries are decompressed and raw binaries moved, both
+-- to the name from bin_name() and marked executable.
+function M.install_asset(path, install_path, options, repo, asset_name)
     local file = require("file")
     local format = M.asset_format(path)
     if format and format.kind == "unsupported" then
@@ -1430,7 +1926,13 @@ function M.install_asset(path, install_path, options, repo)
             file.move(path, canonical)
             archive = canonical
         end
-        require("archiver").decompress(archive, install_path, { strip_components = 1 })
+        M.extract_archive(archive, install_path, options)
+        local executables = M.archive_executables(install_path)
+        warn_if_windows_only(install_path, executables, asset_name or basename(path))
+        local rename = option_string(options, "rename_exe")
+        if rename then
+            rename_main_executable(executables, rename, repo)
+        end
         return
     end
     local dest = file.join_path(install_path, M.bin_name(options, repo, M.safe_filename(path)))
@@ -1451,33 +1953,18 @@ function M.chmod_x(path)
     cmd.exec('chmod +x "$MISE_GHE_BIN"', { env = { MISE_GHE_BIN = path } })
 end
 
--- File extensions Windows runs through PATHEXT.
-local WINDOWS_EXEC_SUFFIXES = { ".exe", ".cmd", ".bat", ".ps1", ".com" }
-
---- Resolve and validate the installed binary name for a repository.
--- The bin option is preferred; rename_exe is a deprecated synonym. On Windows
--- the name gets the asset's executable extension (default .exe) unless it
--- already has one, because Windows only runs files with a PATHEXT extension.
+--- Resolve and validate the installed name of a single-file asset.
+-- The bin option is preferred; rename_exe means the same for a single file.
+-- On Windows the name gets the asset's executable extension (default .exe)
+-- unless it already has one, because Windows only runs files with a PATHEXT
+-- extension.
 function M.bin_name(options, repo, asset_name)
-    local name = option_string(options, "bin")
-        or option_string(options, "rename_exe") -- deprecated: use bin
-        or repo
+    local name = option_string(options, "bin") or option_string(options, "rename_exe") or repo
     local safe = M.safe_filename(name)
     if not safe then
         error("Invalid binary name")
     end
-    if is_windows() and not any_suffix(safe:lower(), WINDOWS_EXEC_SUFFIXES) then
-        local ext = ".exe"
-        if type(asset_name) == "string" then
-            for _, suffix in ipairs(WINDOWS_EXEC_SUFFIXES) do
-                if ends_with(asset_name:lower(), suffix) then
-                    ext = suffix
-                end
-            end
-        end
-        safe = safe .. ext
-    end
-    return safe
+    return windows_exec_name(safe, asset_name)
 end
 
 return M

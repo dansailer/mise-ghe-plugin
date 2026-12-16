@@ -21,7 +21,8 @@ function PLUGIN:BackendInstall(ctx)
     local token = ghe.token(options, api_url)
     local release = ghe.get_release(api_url, owner, repo, version, token)
     local verify = ghe.verify_mode(options)
-    local asset = ghe.pick_asset(release.assets, options)
+    -- {{ version }} in asset_pattern is the release's version without its tag prefix.
+    local asset = ghe.pick_asset(release.assets, options, ghe.normalize_tag(release.tag_name or version))
     local filename = ghe.safe_filename(asset.name)
     if not filename then
         error("Selected release asset has an unsafe name: " .. tostring(asset.name))
@@ -31,7 +32,7 @@ function PLUGIN:BackendInstall(ctx)
     ghe.download_asset(asset, archive_path, token, api_url)
     ghe.verify_asset(archive_path, asset, release.assets, verify, download_path, token, api_url)
 
-    ghe.install_asset(archive_path, install_path, options, repo)
+    ghe.install_asset(archive_path, install_path, options, repo, asset.name)
 
     return {}
 end

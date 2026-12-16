@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-16
+
+The options shared with mise's `github:` backend now mean the same in both, so tool entries can move between the backends. See [Upgrading from 1.x](README.md#upgrading-from-1x).
+
+### Breaking
+
+- `asset_pattern` is a glob for the whole asset name (`*`, `?`, case-sensitive) with `{{ version }}`, `{{ os() }}` and `{{ arch() }}` templates. It replaces platform detection, and the shortest matching name wins. A 1.x substring such as `asset_pattern = "linux-amd64"` becomes `matching = "linux-amd64"`; the error for a pattern without wildcards says so.
+- `matching` filters the assets and then selects the asset for the current platform. It no longer accepts assets for another platform; use `asset_pattern` for those.
+- `MISE_GITHUB_ENTERPRISE_TOKEN` and `GHE_API_URL` are no longer read; use `MISE_GHE_TOKEN` and `MISE_GHE_API_URL`. One shared token cannot serve several instances, and `github:` sends `MISE_GITHUB_ENTERPRISE_TOKEN` to every Enterprise host.
+- `rename_exe` renames the main executable of an extracted archive (the one named after the repository, else one whose name contains it, else the first). For a single-file asset it still works like `bin`.
+- An archive's top-level directory is removed only when it is the archive's only entry. Archives with files at the root or several top-level directories (`completions/`, `manpages/`) keep their layout instead of being flattened. `strip_components = "1"` restores the old behaviour.
+
+### Added
+
+- Several GitHub instances: install the plugin once per instance under different names (e.g. `ghe` for GitHub Enterprise Server and `ghec` for GitHub Enterprise Cloud). Each copy reads the variables of its own name, `MISE_<NAME>_API_URL`, `MISE_<NAME>_TOKEN`, `MISE_<NAME>_TOKEN_HOSTS`, `MISE_<NAME>_VERIFY` and `MISE_<NAME>_ALLOW_GITHUB_TOKEN`, and a token is never sent to another instance's host. Installed as `ghe`, nothing changes.
+- `strip_components` tool option (`0` or `1`).
+- A missing repository is reported as such: the error says whether the owner exists and suggests repositories with the same name, e.g. `Did you mean platform-team/deploy-cli?`.
+- On Linux and macOS, programs in an archive whose execute bit was lost (zip files made on Windows) get it back.
+- A warning when an archive installed on Linux or macOS contains only Windows programs.
+- `mise.toml` with the development tools and `check`, `test`, `lint`, `lint:actions` (jactionlint), `lint:shell` (shellcheck), `fmt` and `smoke` tasks. CI installs the same tools with `jdx/mise-action` and runs `mise run check`.
+- CI tests the oldest supported mise (2026.11.0), and installs archives with files at the root (fzf), several top-level directories (goreleaser), a glob `asset_pattern` with templates and `rename_exe`. Actions are pinned to commit SHAs, and Dependabot waits 7 days before proposing a new release.
+
+### Changed
+
+- Downloads are verified with mise's checksum module on mise 2026.12.0 and newer; older mise still uses `sha256sum`, `shasum` or `certutil`.
+- Warnings about a withheld token variable appear only when no other source supplied a token, so a working gh login no longer prints them.
+- A refused download names the download host and the API host.
+- `test/smoke.sh` ignores the state of a shell with `mise activate` and keeps mise shims off `PATH`.
+
 ## [1.0.0] - 2026-12-15
 
 Install uses mise's archiver only ([#29](https://github.com/dansailer/mise-ghe-plugin/pull/29), [#30](https://github.com/dansailer/mise-ghe-plugin/pull/30)).
@@ -42,6 +71,7 @@ First release. `ghe:org/repo` installs tools from GitHub Enterprise release asse
 - Infinite recursion when `gh` resolved to mise's own shim ([#3](https://github.com/dansailer/mise-ghe-plugin/pull/3)). When `github-cli` is configured, mise installs it first and puts the real `gh` on `PATH` ([#22](https://github.com/dansailer/mise-ghe-plugin/pull/22)).
 - Raw binaries on Windows are installed with an executable extension ([#21](https://github.com/dansailer/mise-ghe-plugin/pull/21)).
 
-[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/dansailer/mise-ghe-plugin/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/dansailer/mise-ghe-plugin/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/dansailer/mise-ghe-plugin/releases/tag/v0.1.0
