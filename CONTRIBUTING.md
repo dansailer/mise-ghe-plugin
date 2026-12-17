@@ -17,23 +17,28 @@ Thanks for helping. Bug reports, fixes and new asset formats are welcome.
 | `lib/ghe.lua` | All logic: API URL, tokens, release and asset selection, download, install |
 | `test/ghe_check.lua` | Offline unit tests; mise's Lua modules (`http`, `cmd`, `file`, ...) are stubbed |
 | `test/smoke.sh` | End-to-end install with a real mise, used by CI |
-| `mise.toml` | Development tools and tasks |
+| `test/sync_internal_test.sh` | Tests `scripts/sync-internal.sh` against local bare repositories |
+| `scripts/sync-internal.sh` | `mise run sync-internal`: push `main` and tags to an internal mirror |
+| `mise.toml`, `mise.lock` | Development tools (pinned and locked) and tasks |
 
 The plugin runs in mise's embedded Lua 5.1. Only use the [mise Lua modules](https://mise.jdx.dev/plugin-lua-modules.html) and the Lua standard library.
 
 ## Checks
 
-The repository's `mise.toml` pins the tools (LuaJIT, stylua, luacheck, jactionlint, shellcheck) and defines the tasks. CI installs the same tools with [`jdx/mise-action`](https://github.com/jdx/mise-action) and runs the same tasks:
+The repository's `mise.toml` pins the tools (LuaJIT, stylua, luacheck, jactionlint, shellcheck), `mise.lock` locks their downloads, and `mise.toml` defines the tasks. CI installs the same tools with [`jdx/mise-action`](https://github.com/jdx/mise-action) and runs the same tasks:
 
 ```sh
-mise install            # once
-mise run check          # everything below, as CI runs it
-mise run test           # unit tests
-mise run lint           # luacheck
-mise run lint:actions   # jactionlint: workflows and dependabot.yml (shellcheck checks their run: scripts)
-mise run lint:shell     # shellcheck test/smoke.sh
-mise run fmt            # format with stylua (fmt:check only checks)
-mise run smoke          # end-to-end installs from public github.com (see below)
+mise install                  # once
+mise tasks                    # list the tasks
+mise run check                # everything below except smoke, as CI runs it
+mise run test                 # unit tests
+mise run test-sync            # sync-internal against local bare repositories
+mise run lint                 # luacheck
+mise run lint-actions         # jactionlint: workflows and dependabot.yml (shellcheck checks their run: scripts)
+mise run lint-shell           # shellcheck scripts/ and test/
+mise run fmt                  # format with stylua (fmt-check only checks)
+mise run smoke                # end-to-end installs from public github.com (see below)
+mise run lint-actions-online  # jactionlint online checks; CI runs them weekly and on workflow changes
 ```
 
 Actions in the workflows are pinned to commit SHAs with the version in a comment; Dependabot updates them after a 7-day cooldown. jactionlint reports an unpinned action.
@@ -79,6 +84,20 @@ Expect:
 - A wrong owner or repository name fails with a message that says which part is wrong and suggests repositories with the same name.
 
 Never print or log a token, and never interpolate paths or tokens into `cmd.exec` command strings: pass them through `env`.
+
+## Syncing to an internal mirror
+
+`mise run sync-internal` pushes `main` and the tags of `origin` to an internal copy of the repository, for example on a GitHub Enterprise Server that cannot reach github.com. Put the mirror's URL in `.internal-remote` once; the file is gitignored, so the URL stays out of git history and `.git/config`:
+
+```sh
+echo 'git@ghe.example.com:org/mise-ghe-plugin.git' > .internal-remote
+mise run sync-internal
+```
+
+- Blank lines and lines starting with `#` are ignored; exactly one URL is allowed.
+- It fetches `origin` first and pushes only what `origin` has, not local branches or tags.
+- It never forces. If the mirror's `main` or a tag diverged from `origin`, the push fails and the mirror is left as it is.
+- The URL is not printed; git errors show `<internal>` in its place. The task refuses to run if `.internal-remote` is tracked or not ignored.
 
 ## Commits and pull requests
 

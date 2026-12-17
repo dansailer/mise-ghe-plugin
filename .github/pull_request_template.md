@@ -6,8 +6,7 @@ Closes #
 
 ## How tested
 
-- [ ] `lua5.1 test/ghe_check.lua`
-- [ ] `luacheck .`
+- [ ] `mise run check`
 - [ ] Installed a tool with mise (which tool, OS):
 
 ## Checklist
