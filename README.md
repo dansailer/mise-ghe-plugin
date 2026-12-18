@@ -347,7 +347,7 @@ Verified with mise 2026.11.9.
 
 With mise installed, `mise install && mise run check` runs what CI runs, and `mise tasks` lists every task. Tests, lint, and checks against a real GitHub Enterprise host are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It proposes one signed snapshot commit of `main` from `origin`, without `.github/workflows`, through the branch `sync/public-main` and a pull request into the internal `main`, and adds signed snapshot tags with the same names as the public tags. No public commit is pushed, so it works where the internal `main` is protected, needs a review and requires signed commits. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
+To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It proposes one signed snapshot commit of `main` from `origin`, without `.github/workflows`, through the branch `sync/public-main` and a pull request into the internal `main`, and, once that is merged, adds signed tags on the internal `main` for the public tags on that commit. No public commit is pushed, so it works where the internal `main` is protected, needs a review and requires signed commits. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
 
 ---
 

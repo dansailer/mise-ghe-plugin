@@ -13,8 +13,8 @@
 # public commit or tag is pushed. Instead the task builds a tree equal to
 # origin's main without .github/workflows, commits it as one new signed commit
 # on top of the internal main, and pushes that commit to a sync branch
-# (default sync/public-main). Missing tags get a signed snapshot commit and a
-# signed annotated tag of their own.
+# (default sync/public-main). Public tags on origin's main become signed
+# annotated tags on the internal main once the snapshot is merged.
 set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
@@ -181,11 +181,14 @@ if [ "${#fetch_specs[@]}" -gt 0 ]; then
 fi
 
 # stripped_tree <commit>: the commit's tree without .github/workflows.
+# --force: the temporary index holds another commit's tree, so git rm's
+# up-to-date check against HEAD and the work tree does not apply. Errors are
+# returned explicitly, as command substitution does not inherit set -e.
 index="$(git rev-parse --git-dir)/sync-internal-index"
 stripped_tree() {
     rm -f "$index"
-    GIT_INDEX_FILE="$index" git read-tree "$1"
-    GIT_INDEX_FILE="$index" git rm -r -q --cached --ignore-unmatch .github/workflows >/dev/null
+    GIT_INDEX_FILE="$index" git read-tree "$1" || return 1
+    GIT_INDEX_FILE="$index" git rm -r -q -f --cached --ignore-unmatch .github/workflows >/dev/null || return 1
     GIT_INDEX_FILE="$index" git write-tree
 }
 
@@ -247,34 +250,34 @@ else
     fi
 fi
 
-# Tags: each public tag missing on the internal repository gets a signed
-# snapshot commit of its tree without workflows, and a signed annotated tag
-# with the same name. Public tag objects and commits are never pushed.
+# Tags: only public tags on the synced public main are proposed. They are
+# created once the snapshot is merged, as signed annotated tags on the
+# internal main, so a tag always points at the reviewed commit on main,
+# whatever merge method was used. Tags on older public commits are skipped,
+# and public tag objects and commits are never pushed.
 tagdir="$(mktemp -d)"
 git init --quiet --bare "$tagdir"
 printf '%s\n' "$(git rev-parse --path-format=absolute --git-common-dir)/objects" >"$tagdir/objects/info/alternates"
 made=0
 failed=0
+pending=()
 while read -r obj ref; do
     name="${ref#"$ns/tags/"}"
+    [ "$(git rev-parse "$obj^{commit}")" = "$public" ] || continue
     if [ -n "$(remote_sha "refs/tags/$name")" ]; then
-        # Never move or overwrite an existing internal tag. Compare its tree
-        # with the snapshot this tag would get, and warn if they differ.
+        # Never move or overwrite an existing internal tag; warn if it does
+        # not hold the content of main.
         existing="$(git rev-parse -q --verify "$ns/internal/tags/$name^{commit}^{tree}" 2>/dev/null || true)"
-        if [ "$existing" != "$(stripped_tree "$obj^{commit}")" ]; then
+        if [ "$existing" != "$main_tree" ]; then
             warn "tag $name already exists on the internal repository with different content; left unchanged"
         fi
         continue
     fi
-    target="$(git rev-parse "$obj^{commit}")"
-    target_short="$(git rev-parse --short "$target")"
-    if [ "$target" = "$public" ]; then
-        tag_commit="$snapshot"
-    else
-        tag_commit="$(signed_commit "$(stripped_tree "$target")" "sync: public tag $name ($target_short)" "Public-Commit: $target")"
+    if [ "$main_synced" = 0 ]; then
+        pending+=("$name")
+        continue
     fi
-    git update-ref "$ns/snapshots/$name" "$tag_commit"
-    if ! out="$(GIT_DIR="$tagdir" git tag -s -m "sync: public tag $name ($target_short)" "$name" "$tag_commit" 2>&1)"; then
+    if ! out="$(GIT_DIR="$tagdir" git tag -s -m "sync: public tag $name ($short)" "$name" "$internal_main" 2>&1)"; then
         redact "$out"
         die "signing tag $name failed; check your git signing configuration"
     fi
@@ -289,18 +292,40 @@ done < <(git for-each-ref --format='%(objectname) %(refname)' "$ns/tags/")
 if [ "$failed" -gt 0 ]; then
     warn "$failed tag(s) not pushed (a tag ruleset may forbid it); pushed $made"
 elif [ "$made" -gt 0 ]; then
-    say "pushed $made signed snapshot tag(s)"
+    say "pushed $made signed tag(s) on the internal main"
+elif [ "${#pending[@]}" -gt 0 ]; then
+    say "tags ${pending[*]} are added once the pull request is merged; rerun then"
 else
-    say "tags: no missing tags"
+    say "tags: no missing tags on main"
 fi
 
 [ "$main_synced" = 0 ] || exit 0
+
+# A pull request needs a base branch. In a repository without main (the
+# first push made the sync branch its default branch), main has to be
+# created from the sync branch once, by hand.
+if [ -z "$internal_main" ]; then
+    say "the internal repository has no main branch, so no pull request can be opened"
+    say "create main from $branch once: rename $branch to main in the repository's"
+    say "branch settings (this also makes it the default branch), then rerun"
+    if [ -n "$host" ]; then
+        printf '%s://%s/%s/branches\n' "$web" "$host" "$repo"
+    else
+        say "the internal URL is not a GitHub URL, so no link can be built"
+    fi
+    exit 0
+fi
 
 title="Sync public main ($short)"
 pr_body="Adds a signed snapshot of the public MAINREF ($short) without .github/workflows, as one commit on top of MAINREF.
 
 Any merge method works."
 pr_body="${pr_body//MAINREF/main}"
+if [ "${#pending[@]}" -gt 0 ]; then
+    pr_body="$pr_body
+
+After merging, rerun mise run sync-internal to add the signed tag(s) ${pending[*]} on main."
+fi
 
 if [ -n "$host" ] && command -v gh >/dev/null 2>&1 &&
     GH_HOST="$host" gh auth status --hostname "$host" >/dev/null 2>&1; then

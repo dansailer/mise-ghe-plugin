@@ -47,7 +47,7 @@ stripped_tree() {
     local idx="$tmp/expect-index"
     rm -f "$idx"
     GIT_INDEX_FILE="$idx" git -C "$tmp/origin.git" read-tree "$1"
-    GIT_INDEX_FILE="$idx" git -C "$tmp/origin.git" rm -r -q --cached --ignore-unmatch .github/workflows >/dev/null
+    GIT_INDEX_FILE="$idx" git -C "$tmp/origin.git" rm -r -q -f --cached --ignore-unmatch .github/workflows >/dev/null
     GIT_INDEX_FILE="$idx" git -C "$tmp/origin.git" write-tree
 }
 has_workflows() { grep -q '^\.github/workflows/' <<<"$(I ls-tree -r --name-only "$1")"; }
@@ -97,6 +97,9 @@ git push --quiet origin main v1.0.0
 printf 'two\n' >file.txt
 git commit --quiet -am two
 printf 'name: Other\n' >.github/workflows/other.yml
+# ci.yml differs between v1.0.0 and main, so stripping v1.0.0 in the work
+# tree must not trip git rm's up-to-date check.
+printf 'name: CI\non: push\n' >.github/workflows/ci.yml
 git add . && git commit --quiet -m workflows
 git tag -a v2.0.0 -m v2 # annotated, on main
 git push --quiet origin main v2.0.0
@@ -149,22 +152,17 @@ grep -qx "Public-Commit: $(origin_main)" <<<"$(I cat-file -p "$snap")" || fail "
 grep -q "^sync: public main " <<<"$(I cat-file -p "$snap")" || fail "snapshot subject"
 no_public_commits
 
-# Tags: signed annotated tags on signed snapshot commits, workflows stripped.
-for tag in v1.0.0 v2.0.0; do
-    [ "$(I cat-file -t "refs/tags/$tag")" = tag ] || fail "$tag is not an annotated tag"
-    grep -q 'BEGIN SSH SIGNATURE' <<<"$(I cat-file -p "refs/tags/$tag")" || fail "$tag is not signed"
-    tc="$(I rev-parse "refs/tags/$tag^{commit}")"
-    commit_signed "$tc" || fail "commit of $tag is not signed"
-    has_workflows "$tc" && fail "$tag contains workflows"
-done
-[ "$(iref 'refs/tags/v2.0.0^{commit}')" = "$snap" ] || fail "tag on public main should reuse the main snapshot"
-v1c="$(iref 'refs/tags/v1.0.0^{commit}')"
-[ "$(I rev-parse "$v1c^{tree}")" = "$(stripped_tree v1.0.0)" ] || fail "v1.0.0 snapshot tree"
+# Tags: none before the merge. v2.0.0 is on public main and pending,
+# v1.0.0 is on an older commit and skipped.
+[ -z "$(I for-each-ref refs/tags/)" ] || fail "tags pushed before the merge"
+expect_out "tags v2.0.0 are added once the pull request is merged"
 [ -z "$(iref refs/tags/local-only)" ] || fail "local tag pushed"
 ! grep -qF "$tmp/internal.git" <<<"$(git -C "$tmp/work" config --list)" || fail "URL stored in .git/config"
 [ -z "$(git -C "$tmp/work" for-each-ref refs/sync-internal/)" ] || fail "temporary refs left behind"
 [ -z "$(git -C "$tmp/work" tag -l | grep -vx -e v1.0.0 -e v2.0.0 -e local-only || true)" ] || fail "local tags changed"
 expect_out "not a GitHub URL"
+expect_out "has no main branch, so no pull request can be opened"
+grep -q "staged content different" "$tmp/out" && fail "git rm failed while stripping a tag"
 
 # Rerun before the merge: same snapshot reused, nothing new.
 run_sync 0
@@ -180,7 +178,14 @@ I update-ref -d refs/heads/sync/public-main
 run_sync 0
 expect_out "already in sync"
 [ -z "$(iref refs/heads/sync/public-main)" ] || fail "sync branch created although already in sync"
-expect_out "no missing tags"
+expect_out "pushed 1 signed tag(s) on the internal main"
+[ "$(I cat-file -t refs/tags/v2.0.0)" = tag ] || fail "v2.0.0 is not an annotated tag"
+grep -q 'BEGIN SSH SIGNATURE' <<<"$(I cat-file -p refs/tags/v2.0.0)" || fail "v2.0.0 is not signed"
+[ "$(iref 'refs/tags/v2.0.0^{commit}')" = "$snap" ] || fail "v2.0.0 should point at the internal main"
+[ -z "$(iref refs/tags/v1.0.0)" ] || fail "tag on an older public commit pushed"
+no_public_commits
+run_sync 0
+expect_out "no missing tags on main"
 
 # New public commit: new snapshot, parented on the internal main.
 echo three >>"$tmp/work/file.txt"; git -C "$tmp/work" commit --quiet -am three
@@ -224,12 +229,12 @@ expect_out "already in sync"
 no_public_commits
 
 # An existing internal tag is never moved; a differing one gets a warning.
-v1tag="$(iref refs/tags/v1.0.0)"
-git -C "$tmp/work" tag -f v1.0.0 "$(origin_main)"
-git -C "$tmp/work" push --quiet --force origin v1.0.0
+I tag v9.0.0 "$snap"
+git -C "$tmp/work" tag v9.0.0 "$(origin_main)"
+git -C "$tmp/work" push --quiet origin v9.0.0
 run_sync 0
-expect_out "tag v1.0.0 already exists on the internal repository with different content; left unchanged"
-[ "$(iref refs/tags/v1.0.0)" = "$v1tag" ] || fail "existing internal tag was moved"
+expect_out "tag v9.0.0 already exists on the internal repository with different content; left unchanged"
+[ "$(iref refs/tags/v9.0.0)" = "$snap" ] || fail "existing internal tag was moved"
 
 # Consumers install the plugin from the internal tags: a fresh clone at a
 # synced tag has the plugin files and no workflows.
@@ -288,8 +293,11 @@ grep -q "pr create" "$GH_LOG" && fail "created a PR without login"
 
 touch "$GH_LOG.authed"
 : >"$GH_LOG"
+git -C "$tmp/work" tag v5.0.0 && git -C "$tmp/work" push --quiet origin v5.0.0
 run_sync 0 PATH="$tmp/ghbin:$tmp/nogh"
 expect_out "https://ghe.example.test/org/mise-ghe-plugin/pull/8"
+grep -q "add the signed tag(s) v5.0.0 on main" "$GH_LOG.body" || fail "PR body lacks the pending tag"
+[ -z "$(iref refs/tags/v5.0.0)" ] || fail "tag pushed before the merge"
 grep -q "ghe.example.test pr create --repo org/mise-ghe-plugin --base main --head sync/public-main" "$GH_LOG" ||
     { cat "$GH_LOG" >&2; fail "unexpected gh pr create call"; }
 grep -q "signed snapshot" "$GH_LOG.body" || fail "PR body lacks snapshot description"

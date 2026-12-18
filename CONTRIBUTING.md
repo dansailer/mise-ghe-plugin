@@ -18,7 +18,7 @@ Thanks for helping. Bug reports, fixes and new asset formats are welcome.
 | `test/ghe_check.lua` | Offline unit tests; mise's Lua modules (`http`, `cmd`, `file`, ...) are stubbed |
 | `test/smoke.sh` | End-to-end install with a real mise, used by CI |
 | `test/sync_internal_test.sh` | Tests `scripts/sync-internal.sh` against local bare repositories |
-| `scripts/sync-internal.sh` | `mise run sync-internal`: propose a signed snapshot of `main` as a pull request on an internal copy and add signed snapshot tags |
+| `scripts/sync-internal.sh` | `mise run sync-internal`: propose a signed snapshot of `main` as a pull request on an internal copy, and tag the merged `main` |
 | `mise.toml`, `mise.lock` | Development tools (pinned and locked) and tasks |
 
 The plugin runs in mise's embedded Lua 5.1. Only use the [mise Lua modules](https://mise.jdx.dev/plugin-lua-modules.html) and the Lua standard library.
@@ -99,7 +99,8 @@ The internal `main` is protected, needs a review and requires signed commits, an
 
 - `main`: the task builds a tree equal to `origin`'s `main` without `.github/workflows`, and creates one new commit with that tree on top of the current internal `main`. The commit is signed with your git signing key (`git commit-tree -S`, GPG or SSH as configured), with the message `sync: public main <short-sha>` and a `Public-Commit: <sha>` trailer. It is pushed to the branch `sync/public-main` (`SYNC_BRANCH=<name>` changes it), never to the internal `main`. The task then opens a pull request into `main` with `gh`, reuses the open one, or prints the compare link if `gh` is missing or not logged in to the host. Any merge method works.
 - If the internal `main` already has that tree, it prints `already in sync` and opens no pull request. If the sync branch already holds the same signed snapshot, it is reused.
-- Tags: every public tag missing internally gets a signed snapshot commit of that tag's tree without `.github/workflows` (a tag on public `main` reuses the main snapshot), and a signed annotated tag with exactly the same name (`git tag -s`). The first run therefore creates all existing public tags. Existing internal tags are never moved or overwritten; if one has different content, the task warns. A rejected tag push is a warning, and the task still exits 0.
+- Tags: only public tags on the synced `main` commit are added; tags on older commits are skipped. While the pull request is open they are pending (the task and the pull request say so). Once the snapshot is merged, rerun the task: it creates a signed annotated tag with exactly the same name (`git tag -s`) on the internal `main`, so the tag points at the reviewed commit whatever merge method was used. Existing internal tags are never moved or overwritten; if one has different content, the task warns. A rejected tag push is a warning, and the task still exits 0.
+- If the internal repository has no `main` yet, the first run pushes the snapshot to the sync branch only. Rename that branch to `main` once in the repository's branch settings, then rerun.
 - The internal history therefore has one commit per sync, each signed, and no workflow files.
 
 Prerequisites:
