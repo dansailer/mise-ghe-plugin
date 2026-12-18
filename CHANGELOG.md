@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- `mise run sync-internal` pushes `main` and the tags of `origin` to an internal mirror whose URL is in the gitignored `.internal-remote`. It never forces and does not print the URL; `mise run test-sync` tests it against local bare repositories.
+
+### Changed
+
+- Development: tools are pinned to exact versions and locked in `mise.lock`. Tasks are renamed `lint-actions`, `lint-shell` and `fmt-check` (were `lint:actions`, `lint:shell`, `fmt:check`), and `lint-actions-online` runs jactionlint's online checks weekly and on workflow changes.
+- CI: workflows start with no permissions and grant `contents: read` per job; Dependabot checks actions weekly and groups them into one PR; `.github/CODEOWNERS` added.
+
 ## [2.0.0] - 2026-12-16
 
 The options shared with mise's `github:` backend now mean the same in both, so tool entries can move between the backends. See [Upgrading from 1.x](README.md#upgrading-from-1x).

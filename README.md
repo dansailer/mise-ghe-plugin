@@ -316,7 +316,9 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Development
 
-Tests, lint, and checks against a real GitHub Enterprise host are in [CONTRIBUTING.md](CONTRIBUTING.md). With mise installed, `mise install && mise run check` runs what CI runs.
+With mise installed, `mise install && mise run check` runs what CI runs, and `mise tasks` lists every task. Tests, lint, and checks against a real GitHub Enterprise host are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It pushes `main` and the tags from `origin`, never forces, and does not print the URL. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
 
 ---
 

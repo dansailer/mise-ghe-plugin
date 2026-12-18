@@ -12,3 +12,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Internal mirror URL for mise run sync-internal (kept private)
+/.internal-remote

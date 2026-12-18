@@ -1,38 +1,56 @@
+# Tools and tasks for mise-ghe-plugin. `mise install` sets up the pinned tools,
+# `mise tasks` lists the tasks, `mise run <task>` runs one. CI runs the same tasks.
+
+[settings]
+lockfile = true
+
 [tools]
-"conda:luajit" = "2.1"
-stylua = "2"
-"github:lunarmodules/luacheck" = { version = "1.2.0", os = ["linux"] }
+"conda:luajit" = "2.1.1744318430"
+"github:lunarmodules/luacheck" = { version = "1.2.0", os = ["linux"] } # Linux binary only; see CONTRIBUTING.md
 jactionlint = "2.7.2"
-shellcheck = "0.12"
+shellcheck = "0.12.0"
+stylua = "2.7.0"
 
 [tasks.test]
-description = "Offline unit tests"
+description = "Offline unit tests (LUA=lua5.1 runs them on PUC Lua)"
 run = "${LUA:-luajit} test/ghe_check.lua"
 
+[tasks.test-sync]
+description = "Test the sync-internal task against local bare repositories"
+run = "bash test/sync_internal_test.sh"
+
 [tasks.lint]
-description = "luacheck"
+description = "Lint Lua sources with luacheck"
 run = "luacheck ."
 
-[tasks."lint:actions"]
-description = "jactionlint: GitHub Actions workflows and dependabot.yml"
+[tasks.lint-actions]
+description = "Lint and security-audit GitHub Actions workflows and dependabot.yml with jactionlint (runs shellcheck on run: scripts)"
 run = "jactionlint"
 
-[tasks."lint:shell"]
-description = "shellcheck the smoke test"
-run = "shellcheck test/smoke.sh"
+[tasks.lint-actions-online]
+description = "jactionlint with the online checks (impostor commits, vulnerable or archived actions, version comments). Uses GITHUB_TOKEN or GH_TOKEN when set"
+run = "jactionlint --online=strict --strict-exit"
+
+[tasks.lint-shell]
+description = "Check the shell scripts with shellcheck"
+run = "shellcheck scripts/*.sh test/*.sh"
 
 [tasks.fmt]
 description = "Format Lua sources with stylua"
 run = "stylua ."
 
-[tasks."fmt:check"]
-description = "Check formatting without changing files"
+[tasks.fmt-check]
+description = "Check Lua formatting without changing files"
 run = "stylua --check ."
 
 [tasks.check]
-description = "Everything CI runs before the smoke tests"
-depends = ["test", "lint", "lint:actions", "lint:shell", "fmt:check"]
+description = "Run every local check (what the CI check job runs)"
+depends = ["test", "test-sync", "lint", "lint-actions", "lint-shell", "fmt-check"]
 
 [tasks.smoke]
 description = "End-to-end installs from public github.com in an isolated mise"
 run = "test/smoke.sh 'ghe:BurntSushi/ripgrep@14.1.1=rg' 'ghe:jqlang/jq@jq-1.7.1=jq' 'ghe:junegunn/fzf@0.56.3=fzf'"
+
+[tasks.sync-internal]
+description = "Push origin's main and tags to the internal mirror named in .internal-remote (gitignored)"
+run = "scripts/sync-internal.sh"

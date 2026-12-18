@@ -3,10 +3,13 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
     # Wait a week before proposing a new release, so a compromised or broken
     # release is likely to be noticed and pulled first.
     cooldown:
       default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
     commit-message:
       prefix: ci
