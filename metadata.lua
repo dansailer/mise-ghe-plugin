@@ -1,6 +1,6 @@
 PLUGIN = {
     name = "ghe",
-    version = "2.0.0",
+    version = "2.1.0",
     description = "Install GitHub Enterprise release assets as ghe:org/repo",
     homepage = "https://github.com/dansailer/mise-ghe-plugin",
     author = "Daniel Sailer (dansailer)",

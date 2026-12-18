@@ -30,7 +30,7 @@ schema-lint = "github:data-team/schema-lint[api_url=https://github.mycompany.com
 ```toml
 # ghe: backend — once, for every tool on the host
 [plugins]
-ghe = "https://github.com/dansailer/mise-ghe-plugin#v2.0.0"
+ghe = "https://github.com/dansailer/mise-ghe-plugin#v2.1.0"
 
 [env]
 MISE_GHE_API_URL = "https://github.mycompany.com/api/v3"
@@ -69,7 +69,7 @@ Put this in a config file every developer gets: the global `~/.config/mise/confi
 
 ```toml
 [plugins]
-ghe = "https://github.com/dansailer/mise-ghe-plugin#v2.0.0"
+ghe = "https://github.com/dansailer/mise-ghe-plugin#v2.1.0"
 
 [tools]
 github-cli = "latest"           # provides gh for authentication
@@ -78,7 +78,7 @@ github-cli = "latest"           # provides gh for authentication
 MISE_GHE_API_URL = "https://ghe.example.com/api/v3"
 ```
 
-`#v2.0.0` pins that release. Omit the tag to follow the default branch. Tags are listed in the [releases](https://github.com/dansailer/mise-ghe-plugin/releases).
+`#v2.1.0` pins that release. Omit the tag to follow the default branch. Tags are listed in the [releases](https://github.com/dansailer/mise-ghe-plugin/releases).
 
 For GitHub Enterprise Cloud with data residency, set `MISE_GHE_API_URL` to `https://api.<subdomain>.ghe.com`.
 
@@ -95,8 +95,8 @@ Install the plugin once per instance, under a different name. Each copy reads th
 
 ```toml
 [plugins]
-ghe  = "https://github.com/dansailer/mise-ghe-plugin#v2.0.0"   # GitHub Enterprise Server
-ghec = "https://github.com/dansailer/mise-ghe-plugin#v2.0.0"   # GitHub Enterprise Cloud (ghe.com)
+ghe  = "https://github.com/dansailer/mise-ghe-plugin#v2.1.0"   # GitHub Enterprise Server
+ghec = "https://github.com/dansailer/mise-ghe-plugin#v2.1.0"   # GitHub Enterprise Cloud (ghe.com)
 
 [env]
 MISE_GHE_API_URL  = "https://github.example.com/api/v3"
@@ -320,10 +320,10 @@ Internal users install the plugin from the internal repository, whose tags `mise
 
 ```toml
 [plugins]
-ghe = "https://ghe.example.com/org/mise-ghe-plugin.git#v2.0.0"
+ghe = "https://ghe.example.com/org/mise-ghe-plugin.git#v2.1.0"
 ```
 
-The same pin works on the command line: `mise plugins install ghe 'https://ghe.example.com/org/mise-ghe-plugin.git#v2.0.0'`.
+The same pin works on the command line: `mise plugins install ghe 'https://ghe.example.com/org/mise-ghe-plugin.git#v2.1.0'`.
 
 mise does not move a tag pin by itself:
 
@@ -336,7 +336,7 @@ Neither Renovate's mise manager nor Dependabot updates `[plugins]` entries. To p
 
 ```sh
 git ls-remote --tags --refs https://ghe.example.com/org/mise-ghe-plugin.git   # list the internal tags
-mise plugins install --force ghe                                            # after changing #v2.0.0 to the new tag
+mise plugins install --force ghe                                            # after changing #v2.1.0 to the new tag
 ```
 
 Commit the new pin so every developer gets it. Tracking the internal `main` instead (no `#ref`) makes `mise plugins update` pick up each merged sync, but gives up the reviewed, pinned release.
@@ -347,7 +347,7 @@ Verified with mise 2026.11.9.
 
 With mise installed, `mise install && mise run check` runs what CI runs, and `mise tasks` lists every task. Tests, lint, and checks against a real GitHub Enterprise host are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It proposes one signed snapshot commit of `main` from `origin`, without `.github/workflows`, through the branch `sync/public-main` and a pull request into the internal `main`, and adds signed snapshot tags with the same names as the public tags. No public commit is pushed, so it works where the internal `main` is protected, needs a review and requires signed commits. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
+To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It proposes one signed snapshot commit of `main` from `origin`, without `.github/workflows`, through the branch `sync/public-main` and a pull request into the internal `main`, and, once that is merged, adds signed tags on the internal `main` for the public tags on that commit. No public commit is pushed, so it works where the internal `main` is protected, needs a review and requires signed commits. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
 
 ---
 

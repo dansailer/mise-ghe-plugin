@@ -4,14 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-18
+
 ### Added
 
+- `mise run sync-internal` proposes `origin`'s `main` to an internal copy of the repository whose URL is in the gitignored `.internal-remote`. It commits one signed snapshot of `main` without `.github/workflows` on top of the internal `main`, pushes it to the branch `sync/public-main` (`SYNC_BRANCH` overrides it), and opens a pull request with `gh`, or prints the compare link. After the pull request is merged, rerunning the task adds signed annotated tags for public tags on the synced `main` commit, pointing at the internal `main`; tags on older commits are skipped. Existing internal tags are never moved. No public commit or tag is pushed and the URL is never printed, so it works where the internal `main` is protected, needs a review and requires signed commits. `mise run test-sync` tests it against local bare repositories ([#33](https://github.com/dansailer/mise-ghe-plugin/pull/33), [#34](https://github.com/dansailer/mise-ghe-plugin/pull/34)).
 - README: section "Updating the plugin from an internal mirror" on how internal consumers pick up new plugin tags.
-- `mise run sync-internal` pushes `main` and the tags of `origin` to an internal mirror whose URL is in the gitignored `.internal-remote`. It never forces and does not print the URL; `mise run test-sync` tests it against local bare repositories.
 
 ### Changed
 
-- `mise run sync-internal` no longer pushes public commits or tags. It proposes one signed snapshot commit of `origin`'s `main` without `.github/workflows`, on top of the internal `main`, through the branch `sync/public-main` (`SYNC_BRANCH` overrides it) and a pull request opened with `gh`, or prints the compare link. Missing tags get signed snapshot commits and signed annotated tags with the same names; existing internal tags are never moved. This works where the internal `main` is protected, needs a review and requires signed commits.
 - Development: tools are pinned to exact versions and locked in `mise.lock`. Tasks are renamed `lint-actions`, `lint-shell` and `fmt-check` (were `lint:actions`, `lint:shell`, `fmt:check`), and `lint-actions-online` runs jactionlint's online checks weekly and on workflow changes.
 - CI: workflows start with no permissions and grant `contents: read` per job; Dependabot checks actions weekly and groups them into one PR; `.github/CODEOWNERS` added.
 
@@ -82,7 +83,8 @@ First release. `ghe:org/repo` installs tools from GitHub Enterprise release asse
 - Infinite recursion when `gh` resolved to mise's own shim ([#3](https://github.com/dansailer/mise-ghe-plugin/pull/3)). When `github-cli` is configured, mise installs it first and puts the real `gh` on `PATH` ([#22](https://github.com/dansailer/mise-ghe-plugin/pull/22)).
 - Raw binaries on Windows are installed with an executable extension ([#21](https://github.com/dansailer/mise-ghe-plugin/pull/21)).
 
-[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/dansailer/mise-ghe-plugin/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/dansailer/mise-ghe-plugin/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/dansailer/mise-ghe-plugin/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/dansailer/mise-ghe-plugin/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/dansailer/mise-ghe-plugin/releases/tag/v0.1.0
