@@ -6,10 +6,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- README: section "Updating the plugin from an internal mirror" on how internal consumers pick up new plugin tags.
 - `mise run sync-internal` pushes `main` and the tags of `origin` to an internal mirror whose URL is in the gitignored `.internal-remote`. It never forces and does not print the URL; `mise run test-sync` tests it against local bare repositories.
 
 ### Changed
 
+- `mise run sync-internal` no longer pushes public commits or tags. It proposes one signed snapshot commit of `origin`'s `main` without `.github/workflows`, on top of the internal `main`, through the branch `sync/public-main` (`SYNC_BRANCH` overrides it) and a pull request opened with `gh`, or prints the compare link. Missing tags get signed snapshot commits and signed annotated tags with the same names; existing internal tags are never moved. This works where the internal `main` is protected, needs a review and requires signed commits.
 - Development: tools are pinned to exact versions and locked in `mise.lock`. Tasks are renamed `lint-actions`, `lint-shell` and `fmt-check` (were `lint:actions`, `lint:shell`, `fmt:check`), and `lint-actions-online` runs jactionlint's online checks weekly and on workflow changes.
 - CI: workflows start with no permissions and grant `contents: read` per job; Dependabot checks actions weekly and groups them into one PR; `.github/CODEOWNERS` added.
 

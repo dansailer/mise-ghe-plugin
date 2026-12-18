@@ -52,5 +52,5 @@ description = "End-to-end installs from public github.com in an isolated mise"
 run = "test/smoke.sh 'ghe:BurntSushi/ripgrep@14.1.1=rg' 'ghe:jqlang/jq@jq-1.7.1=jq' 'ghe:junegunn/fzf@0.56.3=fzf'"
 
 [tasks.sync-internal]
-description = "Push origin's main and tags to the internal mirror named in .internal-remote (gitignored)"
+description = "Propose a signed snapshot of origin's main as a pull request on the internal repository named in .internal-remote (gitignored), and add signed snapshot tags"
 run = "scripts/sync-internal.sh"
