@@ -18,7 +18,7 @@ Thanks for helping. Bug reports, fixes and new asset formats are welcome.
 | `test/ghe_check.lua` | Offline unit tests; mise's Lua modules (`http`, `cmd`, `file`, ...) are stubbed |
 | `test/smoke.sh` | End-to-end install with a real mise, used by CI |
 | `test/sync_internal_test.sh` | Tests `scripts/sync-internal.sh` against local bare repositories |
-| `scripts/sync-internal.sh` | `mise run sync-internal`: push `main` and tags to an internal mirror |
+| `scripts/sync-internal.sh` | `mise run sync-internal`: propose a signed snapshot of `main` as a pull request on an internal copy and add signed snapshot tags |
 | `mise.toml`, `mise.lock` | Development tools (pinned and locked) and tasks |
 
 The plugin runs in mise's embedded Lua 5.1. Only use the [mise Lua modules](https://mise.jdx.dev/plugin-lua-modules.html) and the Lua standard library.
@@ -87,17 +87,28 @@ Never print or log a token, and never interpolate paths or tokens into `cmd.exec
 
 ## Syncing to an internal mirror
 
-`mise run sync-internal` pushes `main` and the tags of `origin` to an internal copy of the repository, for example on a GitHub Enterprise Server that cannot reach github.com. Put the mirror's URL in `.internal-remote` once; the file is gitignored, so the URL stays out of git history and `.git/config`:
+Development happens on public GitHub, but the plugin is used internally, and mise downloads it from the internal repository's tags. `mise run sync-internal` updates that internal copy through a pull request. Put the internal URL in `.internal-remote` once; the file is gitignored, so the URL stays out of git history and `.git/config`:
 
 ```sh
 echo 'git@ghe.example.com:org/mise-ghe-plugin.git' > .internal-remote
+gh auth login --hostname ghe.example.com   # optional: lets the task open the pull request
 mise run sync-internal
 ```
 
-- Blank lines and lines starting with `#` are ignored; exactly one URL is allowed.
-- It fetches `origin` first and pushes only what `origin` has, not local branches or tags.
-- It never forces. If the mirror's `main` or a tag diverged from `origin`, the push fails and the mirror is left as it is.
-- The URL is not printed; git errors show `<internal>` in its place. The task refuses to run if `.internal-remote` is tracked or not ignored.
+The internal `main` is protected, needs a review and requires signed commits, and the GitHub Actions workflows do not run on the internal server. So no public commit or tag is ever pushed. Instead:
+
+- `main`: the task builds a tree equal to `origin`'s `main` without `.github/workflows`, and creates one new commit with that tree on top of the current internal `main`. The commit is signed with your git signing key (`git commit-tree -S`, GPG or SSH as configured), with the message `sync: public main <short-sha>` and a `Public-Commit: <sha>` trailer. It is pushed to the branch `sync/public-main` (`SYNC_BRANCH=<name>` changes it), never to the internal `main`. The task then opens a pull request into `main` with `gh`, reuses the open one, or prints the compare link if `gh` is missing or not logged in to the host. Any merge method works.
+- If the internal `main` already has that tree, it prints `already in sync` and opens no pull request. If the sync branch already holds the same signed snapshot, it is reused.
+- Tags: every public tag missing internally gets a signed snapshot commit of that tag's tree without `.github/workflows` (a tag on public `main` reuses the main snapshot), and a signed annotated tag with exactly the same name (`git tag -s`). The first run therefore creates all existing public tags. Existing internal tags are never moved or overwritten; if one has different content, the task warns. A rejected tag push is a warning, and the task still exits 0.
+- The internal history therefore has one commit per sync, each signed, and no workflow files.
+
+Prerequisites:
+
+- A signing key configured in git, for example `git config --global gpg.format ssh` and `git config --global user.signingkey ~/.ssh/id_ed25519.pub`. Without one the task stops with a message.
+- Permission to push the sync branch and tags on the internal repository.
+- `gh` logged in to the internal host, if the task should open the pull request.
+
+Other notes: blank lines and lines starting with `#` in `.internal-remote` are ignored, and exactly one URL is allowed. The URL is not printed; git errors show `<internal>` in its place. The pull request or compare link on the last line is the one exception, because it has to name the host. The task refuses to run if `.internal-remote` is tracked or not ignored.
 
 ## Commits and pull requests
 

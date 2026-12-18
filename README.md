@@ -314,11 +314,40 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ---
 
+## Updating the plugin from an internal mirror
+
+Internal users install the plugin from the internal repository, whose tags `mise run sync-internal` creates with the same names as the public releases. Pin the plugin to a tag in `[plugins]`:
+
+```toml
+[plugins]
+ghe = "https://ghe.example.com/org/mise-ghe-plugin.git#v2.0.0"
+```
+
+The same pin works on the command line: `mise plugins install ghe 'https://ghe.example.com/org/mise-ghe-plugin.git#v2.0.0'`.
+
+mise does not move a tag pin by itself:
+
+- `mise plugins update [name]` (alias `mise plugins upgrade`) updates the ref the plugin is checked out at. A tag or commit is detached, so it stays where it is. Only a plugin that follows a branch moves to newer commits.
+- `mise plugins update ghe#v2.1.0` checks out that tag, but does not change `mise.toml`.
+- `mise upgrade --bump`, with or without `--global`, only updates tool versions in `[tools]`. It never touches plugin refs.
+- Changing the tag in `[plugins]` does not move an installed plugin. `mise install` only warns that the installed plugin no longer matches; `mise plugins install --force ghe` reinstalls it from `[plugins]`.
+
+Neither Renovate's mise manager nor Dependabot updates `[plugins]` entries. To pick up new releases, update the pin in the shared config and reinstall:
+
+```sh
+git ls-remote --tags --refs https://ghe.example.com/org/mise-ghe-plugin.git   # list the internal tags
+mise plugins install --force ghe                                            # after changing #v2.0.0 to the new tag
+```
+
+Commit the new pin so every developer gets it. Tracking the internal `main` instead (no `#ref`) makes `mise plugins update` pick up each merged sync, but gives up the reviewed, pinned release.
+
+Verified with mise 2026.11.9.
+
 ## Development
 
 With mise installed, `mise install && mise run check` runs what CI runs, and `mise tasks` lists every task. Tests, lint, and checks against a real GitHub Enterprise host are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
-To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It pushes `main` and the tags from `origin`, never forces, and does not print the URL. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
+To keep a copy on an internal GitHub, put its URL in `.internal-remote` (gitignored) and run `mise run sync-internal`. It proposes one signed snapshot commit of `main` from `origin`, without `.github/workflows`, through the branch `sync/public-main` and a pull request into the internal `main`, and adds signed snapshot tags with the same names as the public tags. No public commit is pushed, so it works where the internal `main` is protected, needs a review and requires signed commits. See [Syncing to an internal mirror](CONTRIBUTING.md#syncing-to-an-internal-mirror).
 
 ---
 
